@@ -335,7 +335,9 @@ export class FigureView {
   /** Write FK (and IK, if enabled) onto the skeleton. Call once per frame. */
   updateSkeleton(jointLimits: boolean, skipBone: string | null) {
     this.group.position.set(this.data.position.x, this.data.position.y, this.data.position.z);
-    this.group.rotation.y = this.data.rotationY * DEG;
+    const turn = this.data.rotation ?? { x: 0, y: this.data.rotationY, z: 0 };
+    this.group.rotation.order = "XYZ";
+    this.group.rotation.set(turn.x * DEG, turn.y * DEG, turn.z * DEG);
     this.group.scale.setScalar(this.data.scale);
     this.group.visible = this.data.visible;
     this.applyRestPositions(true);
@@ -630,6 +632,27 @@ export class FigureView {
     raycaster.far = Math.max(0.01, dist - slop);
     const hits = raycaster.intersectObject(this.mesh, false);
     return hits.length > 0;
+  }
+
+  /**
+   * Lowest world Y of the surfaces that rest on the floor in a prone pose:
+   * the front of the hips and thighs, the hands, and the feet.
+   */
+  surfaceMinY(): number {
+    let min = Infinity;
+    const p = new Vector3();
+    const front = (name: string) => {
+      const seg = this.segMap.get(name);
+      if (!seg || !this.localPoint(name, { x: 0, y: 0, z: Math.max(seg.rz0, seg.rz1) }, p)) return;
+      min = Math.min(min, p.y);
+    };
+    front("hips");
+    front("upperLeg.L");
+    front("upperLeg.R");
+    for (const name of ["hand.L", "hand.R", "middle3.L", "middle3.R", "foot.L", "foot.R"]) {
+      if (this.tipWorld(name, p)) min = Math.min(min, p.y);
+    }
+    return min;
   }
 
   /** Lowest sole estimate in world Y, for snap-to-ground. */

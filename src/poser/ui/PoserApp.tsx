@@ -380,7 +380,7 @@ function PosePanel({
   showBody: boolean;
   tool: GizmoTool;
 }) {
-  const euler = bone ? (figure.pose[bone] ?? { x: 0, y: 0, z: 0 }) : { x: 0, y: 0, z: 0 };
+  const euler = bone ? (figure.pose[bone] ?? { x: 0, y: 0, z: 0 }) : (figure.rotation ?? { x: 0, y: figure.rotationY, z: 0 });
   const lim = bone ? limitsFor(bone) : null;
   const driven = !!bone && figure.ik && engine.solverDrives(bone);
   const [draft, setDraft] = useState<{ axis: "x" | "y" | "z"; text: string } | null>(null);
@@ -445,7 +445,7 @@ function PosePanel({
         <p className="mt-1 text-xs text-muted">Tab next joint, Shift+Tab previous. [ and ] change figure.</p>
       </div>
       <div>
-        <p className="mb-1 text-xs text-muted" title="Local XYZ Euler degrees from the T-pose. Up/Down nudge X, Left/Right nudge Y, comma and period nudge Z. Shift jumps 5 degrees.">
+        <p className="mb-1 text-xs text-muted" title="XYZ Euler degrees. Up/Down nudge X, Left/Right nudge Y, comma and period nudge Z. Shift jumps 5 degrees.">
           Rotation (degrees)
         </p>
         <div className="grid grid-cols-3 gap-2">
@@ -455,11 +455,10 @@ function PosePanel({
               <input
                 type="number"
                 step={1}
-                disabled={!bone}
-                min={limits && lim ? lim[axis][0] : undefined}
-                max={limits && lim ? lim[axis][1] : undefined}
-                className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-2 text-sm text-fg disabled:opacity-40"
-                value={draft?.axis === axis ? draft.text : bone ? String(Number(euler[axis].toFixed(2))) : "0"}
+                min={bone && limits && lim ? lim[axis][0] : undefined}
+                max={bone && limits && lim ? lim[axis][1] : undefined}
+                className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-2 text-sm text-fg"
+                value={draft?.axis === axis ? draft.text : String(Number(euler[axis].toFixed(2)))}
                 onFocus={() => engine.pushHistory()}
                 onBlur={() => setDraft(null)}
                 onChange={(e) => {
@@ -467,7 +466,9 @@ function PosePanel({
                   setDraft({ axis, text });
                   if (text === "" || text === "-" || text === "." || text === "-.") return;
                   const n = Number(text);
-                  if (Number.isFinite(n)) engine.setJointEuler(axis, n);
+                  if (!Number.isFinite(n)) return;
+                  if (bone) engine.setJointEuler(axis, n);
+                  else engine.setFigureEuler(axis, n);
                 }}
               />
             </label>
@@ -476,7 +477,7 @@ function PosePanel({
         <p className="mt-1 text-xs text-muted">
           {bone
             ? `${jointLabel(bone)}. Arrows nudge X and Y, comma and period nudge Z. Shift is 5°.`
-            : "Pick a joint to type its angles."}
+            : "Whole figure. Positive X lays it on its stomach. Arrows nudge X and Y, comma and period nudge Z. Shift is 5°."}
         </p>
         {driven && (
           <p className="text-xs text-warn">This joint is solved by IK. Editing it turns IK off and keeps the current pose.</p>
@@ -497,7 +498,7 @@ function PosePanel({
         <button type="button" title="Move the figure or an IK target (G)" className={btn(tool === "translate")} onClick={() => engine.setTool("translate")}>
           Move
         </button>
-        <button type="button" title="Rotate the selected joint, or yaw the figure (R)" className={btn(tool === "rotate")} onClick={() => engine.setTool("rotate")}>
+        <button type="button" title="Rotate the selected joint, or the whole figure on X, Y, and Z (R)" className={btn(tool === "rotate")} onClick={() => engine.setTool("rotate")}>
           Rotate
         </button>
         <button type="button" title="Scale the whole figure" className={btn(tool === "scale")} onClick={() => engine.setTool("scale")}>
@@ -533,7 +534,7 @@ function PosePanel({
         <p className="mb-1 text-xs text-muted">Pose presets</p>
         <div className="flex flex-wrap gap-1">
           {POSE_PRESETS.map((p) => (
-            <button key={p.id} type="button" title={`Apply the ${p.name} pose`} className={btn()} onClick={() => engine.applyPosePreset(p.id)}>
+            <button key={p.id} type="button" title={p.plant ? `Lay the figure on its stomach: ${p.name}` : `Apply the ${p.name} pose`} className={btn()} onClick={() => engine.applyPosePreset(p.id)}>
               {p.name}
             </button>
           ))}
@@ -959,8 +960,8 @@ function Help({ onClose }: { onClose: () => void }) {
     ["Q / E", "Fly down / up (orbit: E exports)"],
     ["Shift", "Fly faster"],
     ["G / R", "Move gizmo / rotate gizmo"],
-    ["Arrows", "Nudge joint, or the selected face point"],
-    [", / .", "Nudge joint Z, or a face point in and out"],
+    ["Arrows", "Nudge the selected joint, the whole figure, or a face point"],
+    [", / .", "Nudge Z, or a face point in and out"],
     ["Alt", "Face: move only the grabbed point"],
     ["Shift drag", "Face: push a point in or out"],
     ["F", "Frame selection"],

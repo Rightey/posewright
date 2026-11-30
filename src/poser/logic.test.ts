@@ -7,7 +7,7 @@ import { fabrik, solveElbow } from "./ik.ts";
 import { flattenKeys, openPoseJson, type PersonPose } from "./openpose.ts";
 import { animaOutline, animaStrokePx } from "./outline.ts";
 import { encodePngRGB, linearRgbToSrgb } from "./png.ts";
-import { mirrorPose, jointNames, jointsToPose, poseToJoints, nearestEuler, limitsFor } from "./pose.ts";
+import { mirrorPose, jointNames, jointsToPose, poseToJoints, nearestEuler, limitsFor, POSE_PRESETS } from "./pose.ts";
 import { projectToPixel } from "./project.ts";
 import { headLength, layoutFigure, statureOf, footHeel, TOE_DIGITS } from "./proportions.ts";
 import { exportCameraFit, snapResolution } from "./resolution.ts";
@@ -268,6 +268,16 @@ describe("serialization", () => {
     assert.ok(Math.abs(kept.x - 190) < 1);
     assert.ok(Math.abs(kept.y - 10) < 1);
     assert.ok(Math.abs(kept.z - 190) < 1);
+  });
+
+  it("arches the cobra preset backward instead of folding forward", () => {
+    const cobra = POSE_PRESETS.find((p) => p.id === "cobra");
+    assert.ok(cobra);
+    assert.equal(cobra.plant, true);
+    assert.equal(cobra.rotation?.x, 90);
+    assert.ok((cobra.pose.spine?.x ?? 0) < 0);
+    assert.ok((cobra.pose.chest?.x ?? 0) < 0);
+    assert.ok((cobra.pose["lowerArm.L"]?.y ?? 0) < -60);
   });
 });
 

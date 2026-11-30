@@ -48,8 +48,11 @@ export type FigureData = {
   color: string;
   visible: boolean;
   params: BodyParams;
-  /** Ground-plane transform. Y lifts the figure off the floor. */
+  /** Ground-plane place. Y lifts the figure off the floor. */
   position: Vec3;
+  /** Whole-figure XYZ Euler in degrees. Y is the old yaw. Positive X lays the figure on its stomach. */
+  rotation: EulerDeg;
+  /** Yaw in degrees. Kept equal to rotation.y so older files still load. */
   rotationY: number;
   scale: number;
   /** Local XYZ Euler degrees added on top of the T-pose rest. */

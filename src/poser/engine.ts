@@ -25,7 +25,7 @@ import { TransformControls } from "three/addons/controls/TransformControls.js";
 import { createDepthMaterial, FigureView } from "./figure.ts";
 import { FACE_PRESETS, applyFaceOffset, clampFace, clampFaceOffsets } from "./face.ts";
 import { bodyCoverage, drawOpenPose, openPoseJson, type PersonPose } from "./openpose.ts";
-import { mirrorPose, poseById, writeHand, writeToes, composedEuler, clampEuler, jointNames, jointsToPose, poseToJoints, type Pose } from "./pose.ts";
+import { mirrorPose, POSE_PRESETS, writeHand, writeToes, composedEuler, clampEuler, jointNames, jointsToPose, poseToJoints, type Pose } from "./pose.ts";
 import { canvasToRgb, linearRgbToSrgb, pngBlob, rgbaToRgb } from "./png.ts";
 import { animaOutline } from "./outline.ts";
 import { exportCameraFit, snapResolution } from "./resolution.ts";
@@ -485,6 +485,13 @@ export class PoserEngine {
   private normalizeFigure(fig: FigureData) {
     fig.detailedFeet = fig.detailedFeet === true;
     fig.detailedHead = fig.detailedHead === true;
+    const turn = fig.rotation;
+    if (turn && Number.isFinite(turn.x) && Number.isFinite(turn.y) && Number.isFinite(turn.z)) {
+      fig.rotation = { x: turn.x, y: turn.y, z: turn.z };
+    } else {
+      fig.rotation = { x: 0, y: Number(fig.rotationY) || 0, z: 0 };
+    }
+    fig.rotationY = fig.rotation.y;
     fig.face = clampFace(fig.face);
     fig.faceOffsets = clampFaceOffsets(fig.faceOffsets);
     if (typeof fig.faceMirror !== "boolean") fig.faceMirror = true;
@@ -549,11 +556,21 @@ export class PoserEngine {
 
   applyPosePreset(poseId: string) {
     const view = this.selected();
-    const pose = poseById(poseId);
-    if (!view || !pose) return;
+    const preset = POSE_PRESETS.find((p) => p.id === poseId);
+    if (!view || !preset) return;
     this.pushHistory();
-    view.data.pose = clone(pose) as Pose;
+    const prev = view.data.rotation ?? { x: 0, y: view.data.rotationY, z: 0 };
+    const tipped = Math.abs(prev.x) > 1 || Math.abs(prev.z) > 1;
+    view.data.rotation = { x: preset.rotation?.x ?? 0, y: prev.y, z: preset.rotation?.z ?? 0 };
+    view.data.rotationY = prev.y;
+    view.data.pose = clone(preset.pose) as Pose;
     view.data.pelvisOffset = { x: 0, y: 0, z: 0 };
+    if (preset.plant || tipped || preset.rotation) {
+      view.data.position.y = 0;
+      view.updateSkeleton(false, null);
+      const low = preset.plant ? view.surfaceMinY() : view.soleY();
+      if (Number.isFinite(low)) view.data.position.y -= low;
+    }
     view.updateSkeleton(false, null);
     view.captureTargets();
     this.touch();
@@ -670,10 +687,26 @@ export class PoserEngine {
     this.emit();
   }
 
+  /** Whole-figure XYZ degrees. Not clamped by joint limits. */
+  setFigureEuler(axis: "x" | "y" | "z", value: number) {
+    const view = this.selected();
+    if (!view || !Number.isFinite(value)) return;
+    const cur = { ...(view.data.rotation ?? { x: 0, y: view.data.rotationY, z: 0 }) };
+    cur[axis] = value;
+    view.data.rotation = cur;
+    view.data.rotationY = cur.y;
+    this.emit();
+  }
+
   nudgeJoint(axis: "x" | "y" | "z", delta: number) {
     const view = this.selected();
     const bone = this.state.selection.bone;
-    if (!view || !bone || !Number.isFinite(delta)) return;
+    if (!view || !Number.isFinite(delta)) return;
+    if (!bone) {
+      const cur = view.data.rotation?.[axis] ?? (axis === "y" ? view.data.rotationY : 0);
+      this.setFigureEuler(axis, cur + delta);
+      return;
+    }
     this.releaseIkIfDriven(view, bone);
     const cur = view.data.pose[bone]?.[axis] ?? 0;
     this.setJointEuler(axis, cur + delta);
@@ -1158,7 +1191,7 @@ export class PoserEngine {
         }
         return;
       }
-      if (nudge && !e.altKey && this.state.selection.bone) {
+      if (nudge && !e.altKey) {
         e.preventDefault();
         if (!e.repeat) this.pushHistory();
         const step = e.shiftKey ? 5 : 1;
@@ -1206,11 +1239,10 @@ export class PoserEngine {
     if (!bone || tool === "scale") {
       this.gizmo.attach(view.group);
       this.gizmo.setMode(tool === "rotate" ? "rotate" : tool === "scale" ? "scale" : "translate");
-      this.gizmo.space = "world";
-      const rot = tool === "rotate";
-      this.gizmo.showX = !rot;
+      this.gizmo.space = tool === "rotate" ? "local" : "world";
+      this.gizmo.showX = true;
       this.gizmo.showY = true;
-      this.gizmo.showZ = !rot;
+      this.gizmo.showZ = true;
       return;
     }
     if (view.data.ik && ikKey && tool === "translate") {
@@ -1240,7 +1272,13 @@ export class PoserEngine {
     const obj = this.gizmo.object;
     if (obj === view.group) {
       view.data.position = { x: obj.position.x, y: obj.position.y, z: obj.position.z };
-      view.data.rotationY = (obj.rotation.y * 180) / Math.PI;
+      const deg = 180 / Math.PI;
+      view.data.rotation = {
+        x: obj.rotation.x * deg,
+        y: obj.rotation.y * deg,
+        z: obj.rotation.z * deg,
+      };
+      view.data.rotationY = view.data.rotation.y;
       const s = (obj.scale.x + obj.scale.y + obj.scale.z) / 3;
       obj.scale.setScalar(s);
       view.data.scale = s;
@@ -1704,7 +1742,8 @@ export class PoserEngine {
       name: fig.name,
       params: fig.params,
       position: fig.position,
-      rotationY: fig.rotationY,
+      rotation: fig.rotation,
+      rotationY: fig.rotation.y,
       scale: fig.scale,
       pose: fig.pose,
       joints: poseToJoints(fig.pose),
@@ -1746,6 +1785,7 @@ export class PoserEngine {
       name?: string;
       params?: FigureData["params"];
       position?: FigureData["position"];
+      rotation?: FigureData["rotation"];
       rotationY?: number;
       scale?: number;
       pose?: Pose;
@@ -1766,7 +1806,13 @@ export class PoserEngine {
     if (pose) view.data.pose = pose;
     if (data.pelvisOffset) view.data.pelvisOffset = data.pelvisOffset;
     if (data.position) view.data.position = { ...data.position };
-    if (typeof data.rotationY === "number") view.data.rotationY = data.rotationY;
+    if (data.rotation && Number.isFinite(data.rotation.x) && Number.isFinite(data.rotation.y) && Number.isFinite(data.rotation.z)) {
+      view.data.rotation = { ...data.rotation };
+      view.data.rotationY = data.rotation.y;
+    } else if (typeof data.rotationY === "number") {
+      view.data.rotation = { x: 0, y: data.rotationY, z: 0 };
+      view.data.rotationY = data.rotationY;
+    }
     if (typeof data.scale === "number") view.data.scale = data.scale;
     if (typeof data.name === "string" && data.name.trim()) view.data.name = data.name.slice(0, 40);
     if (typeof data.ik === "boolean") view.data.ik = data.ik;

@@ -336,7 +336,15 @@ function P(partial: Pose, hand: HandPreset = "relaxed", toes: ToePreset = "relax
   return pose;
 }
 
-export const POSE_PRESETS: { id: string; name: string; pose: Pose }[] = [
+export const POSE_PRESETS: {
+  id: string;
+  name: string;
+  pose: Pose;
+  /** Whole-figure pitch and roll in degrees. Yaw stays whatever the figure already has. */
+  rotation?: { x: number; z: number };
+  /** Rest the front of the body on the floor after the turn. */
+  plant?: boolean;
+}[] = [
   { id: "t", name: "T-pose", pose: P({}, "open", "open") },
   {
     id: "a",
@@ -480,6 +488,36 @@ export const POSE_PRESETS: { id: string; name: string; pose: Pose }[] = [
       "lowerArm.L": { x: 0, y: -16, z: 0 },
       "lowerArm.R": { x: 0, y: 16, z: 0 },
     }),
+  },
+  {
+    id: "cobra",
+    name: "Cobra",
+    rotation: { x: 90, z: 0 },
+    plant: true,
+    pose: P(
+      {
+        // Backbend. Positive X folds forward, so cobra is the negative side of each torso bone.
+        spine: { x: -24, y: 0, z: 0 },
+        abdomen: { x: -18, y: 0, z: 0 },
+        chest: { x: -16, y: 0, z: 0 },
+        neck: { x: -18, y: 0, z: 0 },
+        head: { x: -10, y: 0, z: 0 },
+        // Elbows bent, hands under the shoulders, palms on the floor.
+        "upperArm.L": { x: 35, y: 0, z: -90 },
+        "upperArm.R": { x: 35, y: 0, z: 90 },
+        "lowerArm.L": { x: 0, y: -85, z: 0 },
+        "lowerArm.R": { x: 0, y: 85, z: 0 },
+        "hand.L": { x: -10, y: -40, z: 25 },
+        "hand.R": { x: -10, y: 40, z: -25 },
+        // Legs long behind, tops of the feet down.
+        "upperLeg.L": { x: 0, y: 0, z: 2 },
+        "upperLeg.R": { x: 0, y: 0, z: -2 },
+        "foot.L": { x: 35, y: 0, z: 0 },
+        "foot.R": { x: 35, y: 0, z: 0 },
+      },
+      "open",
+      "relaxed",
+    ),
   },
 ];
 

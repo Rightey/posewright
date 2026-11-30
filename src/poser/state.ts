@@ -76,6 +76,7 @@ export function makeFigure(index: number, presetId = "adult-f"): FigureData {
     visible: true,
     params: clampParams({ ...preset.params }),
     position: v3((index - 1) * 0.85 - 0, 0, 0),
+    rotation: { x: 0, y: 0, z: 0 },
     rotationY: 0,
     scale: 1,
     pose,
