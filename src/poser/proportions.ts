@@ -363,6 +363,19 @@ export function layoutFigure(raw: BodyParams, detailedFeet = true): Segment[] {
   return segments;
 }
 
+/**
+ * Foot length and ball width for the detailed foot, in meters. Same numbers
+ * layoutFigure uses, so parts that are not built from the toe bones (the
+ * MakeHuman foot, or a figure with simple feet) can still size themselves.
+ */
+export function footSize(raw: BodyParams): { length: number; halfWidth: number } {
+  const p = clampParams(raw);
+  const H = p.heightCm / 100;
+  const length = H * sample(p.age, [0.158, 0.156, 0.152, 0.15, 0.15, 0.149, 0.147]) * lerp(0.96, 1.03, p.sex);
+  const halfWidth = H * 0.03 * (0.92 + p.mass * 0.16) * lerp(0.94, 1, p.sex);
+  return { length, halfWidth };
+}
+
 export const TOE_DIGITS: { name: string; bones: number }[] = [
   { name: "hallux", bones: 2 },
   { name: "second", bones: 3 },

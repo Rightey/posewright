@@ -25,7 +25,8 @@ import {
 import type { PerspectiveCamera } from "three";
 import { clampFace, clampFaceOffsets, faceLineIndices, headAnchors, posedLandmarks } from "./face.ts";
 import { solveIk } from "./ik.ts";
-import { buildFigureGeometry } from "./mesh.ts";
+import { normalizeBodyModel, surfaceModel, usesMakeHumanParts } from "./bodyParts.ts";
+import { buildFigureGeometry, type PartRanges } from "./mesh.ts";
 import type { PersonPose, Keypoint } from "./openpose.ts";
 import { composedEuler, nearestEuler } from "./pose.ts";
 import { headLength, layoutFigure, segmentMap, footHeel, TOE_DIGITS, type Segment } from "./proportions.ts";
@@ -147,6 +148,8 @@ export class FigureView {
     if (typeof data.faceMirror !== "boolean") this.data.faceMirror = true;
     this.data.detailedHead = data.detailedHead === true;
     this.data.detailedFeet = data.detailedFeet === true;
+    this.data.bodyModel = normalizeBodyModel(data.bodyModel);
+    this.data.detailedBody = data.detailedBody === true;
     this.beauty = new MeshStandardMaterial({
       color: skinTint(data.color),
       roughness: 0.64,
@@ -239,7 +242,8 @@ export class FigureView {
 
   rebuild(force = false) {
     const detailed = this.data.detailedFeet === true;
-    const key = `${JSON.stringify(this.data.params)}|${detailed ? "toes" : "simple"}`;
+    const model = surfaceModel(this.data);
+    const key = `${JSON.stringify(this.data.params)}|${detailed ? "toes" : "simple"}|${model}`;
     if (!force && key === this.layoutKey) return;
     this.layoutKey = key;
     this.segments = layoutFigure(this.data.params, detailed);
@@ -249,7 +253,7 @@ export class FigureView {
     for (const b of this.boneList) b.quaternion.identity();
     this.mesh.updateWorldMatrix(true, true);
     const index = new Map(this.boneList.map((b, i) => [b.name, i]));
-    const geom = buildFigureGeometry(this.segments, this.data.params, index);
+    const geom = buildFigureGeometry(this.segments, this.data.params, index, model);
     this.mesh.geometry.dispose();
     this.mesh.geometry = geom;
     this.mesh.material = this.beauty;
@@ -638,7 +642,32 @@ export class FigureView {
    * Lowest world Y of the surfaces that rest on the floor in a prone pose:
    * the front of the hips and thighs, the hands, and the feet.
    */
+  /** Lowest posed world Y over the MakeHuman part vertices, or Infinity if the figure has none of them. */
+  private partMinY(keys: (keyof PartRanges)[]): number {
+    const ranges = this.mesh.geometry.userData.partRanges as PartRanges | undefined;
+    if (!ranges) return Infinity;
+    this.mesh.updateWorldMatrix(true, true);
+    const v = new Vector3();
+    let min = Infinity;
+    for (const key of keys) {
+      const r = ranges[key];
+      if (!r) continue;
+      for (let i = r.start; i < r.start + r.count; i++) {
+        this.mesh.getVertexPosition(i, v);
+        v.applyMatrix4(this.mesh.matrixWorld);
+        if (v.y < min) min = v.y;
+      }
+    }
+    return min;
+  }
+
+  private hasParts(): boolean {
+    return usesMakeHumanParts(surfaceModel(this.data)) && !!this.mesh.geometry.userData.partRanges;
+  }
+
   surfaceMinY(): number {
+    // Full body: the lowest posed vertex anywhere on the figure.
+    if (this.data.detailedBody === true && this.hasParts()) return this.partMinY(["body", "handL", "handR", "footL", "footR"]);
     let min = Infinity;
     const p = new Vector3();
     const front = (name: string) => {
@@ -649,6 +678,7 @@ export class FigureView {
     front("hips");
     front("upperLeg.L");
     front("upperLeg.R");
+    if (this.hasParts()) return Math.min(min, this.partMinY(["handL", "handR", "footL", "footR"]));
     for (const name of ["hand.L", "hand.R", "middle3.L", "middle3.R", "foot.L", "foot.R"]) {
       if (this.tipWorld(name, p)) min = Math.min(min, p.y);
     }
@@ -657,6 +687,8 @@ export class FigureView {
 
   /** Lowest sole estimate in world Y, for snap-to-ground. */
   soleY(): number {
+    // MakeHuman feet: the sole is the real surface, so use its lowest posed vertex.
+    if (this.hasParts()) return this.partMinY(["footL", "footR"]);
     let min = Infinity;
     const p = new Vector3();
     for (const side of ["L", "R"] as const) {

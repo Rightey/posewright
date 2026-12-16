@@ -6,6 +6,16 @@ import {
   Vector3,
 } from "three";
 import type { BodyParams } from "./types.ts";
+import {
+  makeHumanBody,
+  makeHumanParts,
+  replacedByParts,
+  seamTapers,
+  usesMakeHumanParts,
+  type PlacedPart,
+  type SeamTaper,
+  type SurfaceModel,
+} from "./bodyParts.ts";
 import type { Segment } from "./proportions.ts";
 import { footHeel } from "./proportions.ts";
 
@@ -38,6 +48,23 @@ class Builder {
   tri(a: number, b: number, c: number) {
     this.idx.push(a, b, c);
   }
+
+  /** Appends a pre-skinned part (up to 4 influences per vertex). Returns its triangle range in idx. */
+  part(p: PlacedPart): { start: number; count: number } {
+    const base = this.pos.length / 3;
+    const n = p.positions.length / 3;
+    for (let i = 0; i < n; i++) {
+      this.pos.push(p.positions[i * 3], p.positions[i * 3 + 1], p.positions[i * 3 + 2]);
+      this.nrm.push(p.normals[i * 3], p.normals[i * 3 + 1], p.normals[i * 3 + 2]);
+      for (let k = 0; k < 4; k++) {
+        this.skinI.push(p.skinIndex[i * 4 + k]);
+        this.skinW.push(p.skinWeight[i * 4 + k]);
+      }
+    }
+    const start = this.idx.length;
+    for (let t = 0; t < p.index.length; t++) this.idx.push(base + p.index[t]);
+    return { start, count: p.index.length };
+  }
 }
 
 function frame(dir: Vector3): { x: Vector3; y: Vector3; z: Vector3 } {
@@ -54,7 +81,11 @@ function frame(dir: Vector3): { x: Vector3; y: Vector3; z: Vector3 } {
   return { x, y, z };
 }
 
-function addTube(b: Builder, seg: Segment, bone: number, parent: number) {
+/**
+ * `taper` narrows the last ring section to the given end radii, so a MakeHuman
+ * wrist or ankle meets the tube without a step. The rest of the tube is unchanged.
+ */
+function addTube(b: Builder, seg: Segment, bone: number, parent: number, taper?: SeamTaper) {
   const head = new Vector3(seg.head.x, seg.head.y, seg.head.z);
   const tail = new Vector3(seg.tail.x, seg.tail.y, seg.tail.z);
   const delta = tail.clone().sub(head);
@@ -68,8 +99,18 @@ function addTube(b: Builder, seg: Segment, bone: number, parent: number) {
   for (let r = 0; r <= rings; r++) {
     const t = r / rings;
     const center = head.clone().lerp(tail, t);
-    const rx = seg.rx0 + (seg.rx1 - seg.rx0) * t;
-    const rz = seg.rz0 + (seg.rz1 - seg.rz0) * t;
+    let rx = seg.rx0 + (seg.rx1 - seg.rx0) * t;
+    let rz = seg.rz0 + (seg.rz1 - seg.rz0) * t;
+    if (taper) {
+      const from = (rings - 1) / rings;
+      if (t > from) {
+        const k = (t - from) / (1 - from);
+        const ax = seg.rx0 + (seg.rx1 - seg.rx0) * from;
+        const az = seg.rz0 + (seg.rz1 - seg.rz0) * from;
+        rx = ax + (taper.rx - ax) * k;
+        rz = az + (taper.rz - az) * k;
+      }
+    }
     const pw = parent >= 0 && t < 0.25 ? (1 - t / 0.25) * 0.45 : 0;
     for (let s = 0; s <= segs; s++) {
       const a = (s / segs) * Math.PI * 2;
@@ -94,8 +135,10 @@ function addTube(b: Builder, seg: Segment, bone: number, parent: number) {
   const cap0 = b.push(head, n0, bone, parent, parent >= 0 ? 0.45 : 0);
   for (let s = 0; s < segs; s++) b.tri(cap0, start + s + 1, start + s);
   const n1 = axis.clone();
-  const cap1 = b.push(tail, n1, bone, parent, 0);
   const ring = start + rings * row;
+  // A tapered end plugs into a MakeHuman part, which closes it, so it needs no cap.
+  if (taper) return;
+  const cap1 = b.push(tail, n1, bone, parent, 0);
   for (let s = 0; s < segs; s++) b.tri(cap1, ring + s, ring + s + 1);
 }
 
@@ -143,16 +186,25 @@ function addEllipsoid(
   }
 }
 
+/** Where each MakeHuman part sits in the non-indexed geometry, as a vertex range. */
+export type PartRanges = Partial<Record<PlacedPart["key"], { start: number; count: number }>>;
+
 export function buildFigureGeometry(
   segments: Segment[],
   params: BodyParams,
   boneIndex: Map<string, number>,
+  model: SurfaceModel = "tube",
 ): BufferGeometry {
   const b = new Builder();
   const byName = new Map(segments.map((s) => [s.name, s]));
+  const parts = usesMakeHumanParts(model);
+  const full = model === "makehuman-full";
+  const tapers = parts && !full ? seamTapers(segments, params) : new Map<string, SeamTaper>();
   for (const seg of segments) {
+    if (full) break;
     const bone = boneIndex.get(seg.name);
     if (bone === undefined) continue;
+    if (parts && replacedByParts(seg.name)) continue;
     const parent = seg.parent ? (boneIndex.get(seg.parent) ?? -1) : -1;
     if (seg.kind === "ellipsoid") {
       const center = new Vector3(
@@ -163,7 +215,7 @@ export function buildFigureGeometry(
       const ry = Math.max(0.01, Math.abs(seg.tail.y - seg.head.y) / 2);
       addEllipsoid(b, center, seg.rx0, ry, seg.rz0, bone, parent, seg.rings, seg.radial, seg.name === "head");
     } else {
-      addTube(b, seg, bone, parent);
+      addTube(b, seg, bone, parent, tapers.get(seg.name));
     }
   }
 
@@ -171,7 +223,7 @@ export function buildFigureGeometry(
   // so children stay child-shaped. Geometric, not detailed.
   const chest = byName.get("chest");
   const chestBone = boneIndex.get("chest");
-  if (chest && chestBone !== undefined && params.sex < 0.8 && params.age > 14) {
+  if (!full && chest && chestBone !== undefined && params.sex < 0.8 && params.age > 14) {
     const k = (1 - params.sex) * Math.min(1, (params.age - 14) / 8);
     const y = chest.head.y + (chest.tail.y - chest.head.y) * 0.45;
     const r = chest.rx0 * 0.42 * (0.35 + k);
@@ -192,7 +244,14 @@ export function buildFigureGeometry(
     }
   }
 
+  const ranges: PartRanges = {};
+  if (full) ranges.body = b.part(makeHumanBody(segments, params, boneIndex));
+  if (parts) {
+    for (const p of makeHumanParts(segments, params, boneIndex)) ranges[p.key] = b.part(p);
+  }
+
   for (const seg of segments) {
+    if (parts) break;
     if (!seg.name.startsWith("foot.")) continue;
     const bone = boneIndex.get(seg.name);
     const heel = footHeel(seg);
@@ -229,6 +288,8 @@ export function buildFigureGeometry(
     bary[i * 3 + 8] = 1;
   }
   non.setAttribute("barycentric", new BufferAttribute(bary, 3));
+  // toNonIndexed keeps triangle order, so an index range is the same vertex range.
+  non.userData.partRanges = ranges;
   non.computeBoundingSphere();
   if (non.boundingSphere) non.boundingSphere.radius *= 1.6;
   return non;

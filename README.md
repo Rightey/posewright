@@ -67,6 +67,13 @@ The mesh is a `SkinnedMesh` of lofted tubes and ellipsoids, roughly a few thousa
 
 Changing a slider rebuilds the mesh and keeps the current joint rotations.
 
+## Body meshes
+
+- **Hands & feet** (Body tab): "MakeHuman hands & feet" (default) draws sculpted hands and feet from the MakeHuman base mesh on the tube body. "Tube (original)" brings back the old tube hands and feet.
+- **Detailed body mesh** (Body tab, per figure, off by default) draws the whole figure with the MakeHuman base mesh, fitted to the body sliders.
+- The skeleton, poses and OpenPose output are the same with every option. The depth, normal, mask and wire exports use whichever mesh is shown.
+- The meshes are CC0 MakeHuman assets embedded in the app, so it still works offline and as one HTML file. See docs/makehuman-assets.md.
+
 ## Poses
 
 Rest is a T-pose. Joints are XYZ Euler degrees in that frame (see the comment at the top of `src/poser/pose.ts`). The pose panel lists joints in an accordion, one region open at a time; Tab still walks the full list and opens the group it lands in. Type a degree into X, Y, or Z, or nudge with the arrow keys (comma and period change Z). FK attaches a rotation gizmo to the selected joint. IK solves arms and legs with a two-bone law-of-cosines solver (elbows bend back, knees bend forward) and the spine/neck with FABRIK. Editing a joint that IK is driving turns IK off and keeps the pose, so the number you type stays. Joint limits are on by default; uncheck **Joint limits** in the pose panel for a full turn on every axis. Mirror copies one side onto the other.
@@ -125,3 +132,5 @@ If a figure is under about 18% of the frame height, the export panel warns you. 
 ## License
 
 Posewright is free software, released under the [GNU General Public License v3.0](LICENSE).
+
+The hand, foot and body meshes are derived from the MakeHuman base mesh hm08 and its default skeleton weights, which are CC0 1.0 (public domain). See docs/makehuman-assets.md.

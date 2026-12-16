@@ -30,6 +30,13 @@ export type BodyParams = {
   leg: number;
 };
 
+/**
+ * Which surface the figure is skinned with. The skeleton is the same for all of them.
+ * "tube" is the original procedural body. "makehuman-hands-feet" swaps in MakeHuman
+ * hands and feet. A full MakeHuman body can be added here later as another value.
+ */
+export type BodyModel = "tube" | "makehuman-hands-feet";
+
 export type HandPreset = "open" | "relaxed" | "fist" | "point" | "grip";
 export type ToePreset = "open" | "relaxed" | "curl";
 
@@ -63,6 +70,10 @@ export type FigureData = {
   pelvisOffset: Vec3;
   /** Heel and individual toes. Off is the original single-bone foot. */
   detailedFeet: boolean;
+  /** Surface model. Missing in older files, which then get the current default. */
+  bodyModel?: BodyModel;
+  /** Full MakeHuman body mesh ("Detailed body mesh"). Off by default. */
+  detailedBody?: boolean;
   /** Draw the 68 face landmarks on the figure. Off keeps the plain head. */
   detailedHead: boolean;
   /** Deforms the OpenPose face points. The body mesh stays the plain head. */

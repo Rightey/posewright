@@ -9,7 +9,9 @@ import { animaOutline, animaStrokePx } from "./outline.ts";
 import { embedPngText, encodePngRGB, linearRgbToSrgb, readPngText, SCENE_PNG_KEY } from "./png.ts";
 import { mirrorPose, jointNames, jointsToPose, poseToJoints, nearestEuler, limitsFor, POSE_PRESETS, writeHand } from "./pose.ts";
 import { projectToPixel } from "./project.ts";
-import { headLength, layoutFigure, statureOf, footHeel, TOE_DIGITS } from "./proportions.ts";
+import { headLength, layoutFigure, statureOf, footHeel, footSize, TOE_DIGITS } from "./proportions.ts";
+import { buildFigureGeometry, type PartRanges } from "./mesh.ts";
+import { normalizeBodyModel, replacedByParts } from "./bodyParts.ts";
 import { exportCameraFit, snapResolution } from "./resolution.ts";
 import { clone, defaultScene, FIGURE_CAP, FIGURE_COLORS, makeFigure, makeProp, normalizeProp, objectNudgeAxis, scalePropSize } from "./state.ts";
 import { propGeometry } from "./prop.ts";
@@ -575,5 +577,144 @@ describe("reference photo overlay", () => {
     assert.equal(normalizeReference({ src: "blob:abc" }), null);
     assert.equal(normalizeReference(null), null);
     assert.equal(normalizeReference(undefined), null);
+  });
+});
+
+describe("makehuman hands and feet", () => {
+  const boneIndexFor = (segs: ReturnType<typeof layoutFigure>) => new Map(segs.map((s, i) => [s.name, i]));
+  const centroid = (geom: ReturnType<typeof buildFigureGeometry>, r: { start: number; count: number }) => {
+    const pos = geom.getAttribute("position");
+    const c = new Vector3();
+    for (let i = r.start; i < r.start + r.count; i++) c.add(new Vector3(pos.getX(i), pos.getY(i), pos.getZ(i)));
+    return c.multiplyScalar(1 / r.count);
+  };
+
+  it("sizes the foot like the detailed foot layout", () => {
+    for (const params of [adult, { ...adult, sex: 0, age: 8, heightCm: 128, mass: 0.2 }, { ...adult, sex: 0.3, mass: 0.9 }]) {
+      const foot = layoutFigure(params, true).find((s) => s.name === "foot.L")!;
+      const size = footSize(params);
+      assert.ok(Math.abs(foot.tail.z - foot.head.z - size.length * 0.55) < 1e-6);
+      assert.ok(Math.abs(foot.rx1 - size.halfWidth) < 1e-6);
+    }
+  });
+
+  it("decodes, places and mirrors the parts in the figure mesh", () => {
+    const segs = layoutFigure(adult, true);
+    const index = boneIndexFor(segs);
+    const geom = buildFigureGeometry(segs, adult, index, "makehuman-hands-feet");
+    const ranges = geom.userData.partRanges as PartRanges;
+    assert.deepEqual(Object.keys(ranges).sort(), ["footL", "footR", "handL", "handR"]);
+    const hl = centroid(geom, ranges.handL!);
+    const hr = centroid(geom, ranges.handR!);
+    assert.ok(Math.abs(hl.x + hr.x) < 1e-4 && Math.abs(hl.y - hr.y) < 1e-4 && Math.abs(hl.z - hr.z) < 1e-4);
+    const wrist = segs.find((s) => s.name === "hand.L")!;
+    assert.ok(hl.x > wrist.head.x && hl.x < wrist.head.x + 0.15, `hand centroid ${hl.x}`);
+    const fl = centroid(geom, ranges.footL!);
+    const fr = centroid(geom, ranges.footR!);
+    assert.ok(Math.abs(fl.x + fr.x) < 1e-4 && fl.z > 0);
+    assert.ok(geom.getAttribute("barycentric"));
+    const sw = geom.getAttribute("skinWeight");
+    const si = geom.getAttribute("skinIndex");
+    for (const r of Object.values(ranges)) {
+      for (let i = r!.start; i < r!.start + r!.count; i++) {
+        const sum = sw.getX(i) + sw.getY(i) + sw.getZ(i) + sw.getW(i);
+        assert.ok(Math.abs(sum - 1) < 1e-4);
+        assert.ok(si.getX(i) < segs.length);
+      }
+    }
+    // Every right hand vertex is skinned to right side bones.
+    const names = segs.map((s) => s.name);
+    for (let i = ranges.handR!.start; i < ranges.handR!.start + ranges.handR!.count; i++) {
+      if (sw.getX(i) > 0) assert.ok(names[si.getX(i)].endsWith(".R"), names[si.getX(i)]);
+    }
+  });
+
+  it("binds the toes to the foot when the toe joints are off", () => {
+    const segs = layoutFigure(adult, false);
+    const index = boneIndexFor(segs);
+    const geom = buildFigureGeometry(segs, adult, index, "makehuman-hands-feet");
+    const ranges = geom.userData.partRanges as PartRanges;
+    const si = geom.getAttribute("skinIndex");
+    const sw = geom.getAttribute("skinWeight");
+    const used = new Set<string>();
+    for (let i = ranges.footL!.start; i < ranges.footL!.start + ranges.footL!.count; i++) {
+      for (let k = 0; k < 4; k++) {
+        const w = [sw.getX(i), sw.getY(i), sw.getZ(i), sw.getW(i)][k];
+        if (w > 0) used.add(segs[[si.getX(i), si.getY(i), si.getZ(i), si.getW(i)][k]].name);
+      }
+    }
+    assert.ok(used.has("foot.L"));
+    for (const n of used) assert.ok(["foot.L", "lowerLeg.L"].includes(n), n);
+  });
+
+  it("keeps the tube body when asked, and skips the replaced tubes otherwise", () => {
+    const segs = layoutFigure(adult, true);
+    const index = boneIndexFor(segs);
+    const tube = buildFigureGeometry(segs, adult, index);
+    assert.deepEqual(tube.userData.partRanges, {});
+    assert.equal(normalizeBodyModel(undefined), "makehuman-hands-feet");
+    assert.equal(normalizeBodyModel("tube"), "tube");
+    assert.ok(replacedByParts("index3.R") && replacedByParts("hallux2.L") && replacedByParts("foot.L"));
+    assert.ok(!replacedByParts("lowerArm.L") && !replacedByParts("lowerLeg.R"));
+    const mh = buildFigureGeometry(segs, adult, index, "makehuman-hands-feet");
+    assert.ok(mh.getAttribute("position").count < tube.getAttribute("position").count * 2);
+  });
+
+  it("stands on the floor and leaves the OpenPose keypoints alone", () => {
+    const cam = new PerspectiveCamera(35, 1, 0.1, 100);
+    cam.position.set(0.3, 1, 4);
+    cam.lookAt(0, 0.9, 0);
+    cam.updateMatrixWorld(true);
+    const rc = new Raycaster();
+    const sample = (model: "tube" | "makehuman-hands-feet", detailed: boolean) => {
+      const fig = makeFigure(1, "adult-f");
+      fig.bodyModel = model;
+      fig.detailedFeet = detailed;
+      writeHand(fig.pose, "L", "fist");
+      const view = new FigureView(fig);
+      view.updateSkeleton(true, null);
+      return { view, json: openPoseJson([view.samplePose(cam, 768, 768, false, rc)], 768, 768, true) };
+    };
+    for (const detailed of [false, true]) {
+      const a = sample("tube", detailed);
+      const b = sample("makehuman-hands-feet", detailed);
+      assert.equal(a.json, b.json);
+      // Simple feet stand at the floor. Relaxed toes curl the MakeHuman toe pads about a centimeter
+      // below it, and soleY reports that real low point so snap-to-ground lifts the figure.
+      const sole = b.view.soleY();
+      assert.ok(detailed ? sole < 0 && sole > -0.02 : Math.abs(sole) < 0.004, `sole ${sole}`);
+      assert.ok(Number.isFinite(b.view.surfaceMinY()));
+    }
+    assert.equal(makeFigure(1, "adult-m").bodyModel, "makehuman-hands-feet");
+  });
+
+  it("builds the detailed body mesh on the same bones, sized by the sliders", () => {
+    const cam = new PerspectiveCamera(35, 1, 0.1, 100);
+    cam.position.set(0.3, 1, 4);
+    cam.lookAt(0, 0.9, 0);
+    cam.updateMatrixWorld(true);
+    const rc = new Raycaster();
+    const top = (preset: string, body: boolean) => {
+      const fig = makeFigure(1, preset);
+      fig.detailedBody = body;
+      const view = new FigureView(fig);
+      view.updateSkeleton(true, null);
+      const ranges = view.mesh.geometry.userData.partRanges as PartRanges;
+      const pos = view.mesh.geometry.getAttribute("position");
+      let maxY = 0;
+      if (ranges.body) for (let i = ranges.body.start; i < ranges.body.start + ranges.body.count; i++) maxY = Math.max(maxY, pos.getY(i));
+      return { view, ranges, maxY, json: openPoseJson([view.samplePose(cam, 768, 768, false, rc)], 768, 768, true) };
+    };
+    const off = top("adult-f", false);
+    const on = top("adult-f", true);
+    assert.equal(off.ranges.body, undefined);
+    assert.ok(on.ranges.body && on.ranges.handL && on.ranges.footR);
+    assert.equal(on.json, off.json);
+    assert.ok(Math.abs(on.view.soleY()) < 0.004, "sole " + on.view.soleY());
+    assert.ok(Math.abs(on.view.surfaceMinY() - on.view.soleY()) < 0.02);
+    const adultTop = on.maxY;
+    const childTop = top("child", true).maxY;
+    assert.ok(Math.abs(adultTop - on.view.data.params.heightCm / 100) < 0.04, "adult top " + adultTop);
+    assert.ok(childTop < adultTop - 0.3, "child top " + childTop);
   });
 });
