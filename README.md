@@ -67,10 +67,11 @@ The mesh is a `SkinnedMesh` of lofted tubes and ellipsoids, roughly a few thousa
 
 Changing a slider rebuilds the mesh and keeps the current joint rotations.
 
-## Body meshes
+## Hands and feet
 
-- **Hands & feet** (Body tab): "MakeHuman hands & feet" (default) draws sculpted hands and feet from the MakeHuman base mesh on the tube body. "Tube (original)" brings back the old tube hands and feet.
-- The skeleton, poses and OpenPose output are the same with every option. The depth, normal, mask and wire exports use whichever mesh is shown.
+- **Detailed hands** (Body tab, per figure, on by default) draws the MakeHuman hands. Off brings back the original tube hands.
+- **Detailed feet** (Body tab, per figure, off by default) draws the MakeHuman feet and adds the heel and toe joints. Off is the original single-bone tube foot.
+- Detailed hands never changes the skeleton, poses or OpenPose output. Detailed feet adds the toe joints, so it changes the foot and toe OpenPose points, as it always did. The depth, normal, mask and wire exports use whichever mesh is shown.
 - The meshes are CC0 MakeHuman assets embedded in the app, so it still works offline and as one HTML file. See docs/makehuman-assets.md.
 
 ## Poses

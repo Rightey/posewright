@@ -1,10 +1,10 @@
 /**
- * Body models and the MakeHuman hand and foot parts.
+ * The MakeHuman hand and foot parts, chosen per figure by the "Detailed hands" and
+ * "Detailed feet" checkboxes. The rest of the figure is always the tube body.
  *
- * A figure's skeleton never changes with the body model, so OpenPose output and
- * every pose stay the same. Only the skinned surface changes:
- * - "tube": the original procedural tubes for every body part.
- * - "makehuman-hands-feet": tube body, MakeHuman hands and feet (step 1).
+ * The skeleton only changes with "Detailed feet" (toe joints), exactly as before, so
+ * the hand choice never changes OpenPose output and the foot choice changes it the
+ * same way the old Detailed feet checkbox did.
  *
  * The parts are stored once, for the left side of a default adult (see
  * makehumanParts.data.ts), and are scaled to the figure's proportions and
@@ -12,30 +12,32 @@
  */
 import { MH_FOOT_L, MH_HAND_L, type PackedPart } from "./makehumanParts.data.ts";
 import { footSize, type Segment } from "./proportions.ts";
-import type { BodyModel, BodyParams } from "./types.ts";
+import type { BodyParams } from "./types.ts";
 
-export const BODY_MODELS: { id: BodyModel; name: string; title: string }[] = [
-  {
-    id: "makehuman-hands-feet",
-    name: "MakeHuman hands & feet",
-    title: "Sculpted hands and feet from the MakeHuman base mesh (CC0) on the tube body. They follow the finger and toe joints.",
-  },
-  { id: "tube", name: "Tube (original)", title: "The original tube hands and feet." },
-];
+/** Which MakeHuman parts a figure uses. The rest of it is always the tube body. */
+export type PartChoice = { hands: boolean; feet: boolean };
 
-export const DEFAULT_BODY_MODEL: BodyModel = "makehuman-hands-feet";
-
-export function normalizeBodyModel(v: unknown): BodyModel {
-  return v === "tube" || v === "makehuman-hands-feet" ? v : DEFAULT_BODY_MODEL;
+/**
+ * Reads the two checkboxes, mapping older files:
+ * - detailedHands missing: the old "Hands & feet" dropdown decides (tube = off, otherwise on).
+ * - the old dropdown set to tube: the feet were tubes too, so detailed feet is read as off.
+ * The old detailedBody flag is ignored.
+ */
+export function partChoice(fig: { detailedHands?: boolean; detailedFeet?: boolean; bodyModel?: unknown }): PartChoice {
+  const legacyTube = fig.bodyModel === "tube";
+  const hands = typeof fig.detailedHands === "boolean" ? fig.detailedHands : !legacyTube;
+  const feet = fig.detailedFeet === true && !legacyTube;
+  return { hands, feet };
 }
 
-export function usesMakeHumanParts(model: BodyModel | undefined): boolean {
-  return normalizeBodyModel(model) === "makehuman-hands-feet";
+/** Hand segments the MakeHuman hands replace. Their bones stay; only their tube or box surface is skipped. */
+export function replacedByHands(name: string): boolean {
+  return /^(hand|thumb\d|index\d|middle\d|ring\d|pinky\d)\.[LR]$/.test(name);
 }
 
-/** Segments the parts replace. Their bones stay; only their tube or box surface is skipped. */
-export function replacedByParts(name: string): boolean {
-  return /^(hand|foot|thumb\d|index\d|middle\d|ring\d|pinky\d|hallux\d|second\d|third\d|fourth\d|fifth\d)\.[LR]$/.test(name);
+/** Foot segments the MakeHuman feet replace. */
+export function replacedByFeet(name: string): boolean {
+  return /^(foot|hallux\d|second\d|third\d|fourth\d|fifth\d)\.[LR]$/.test(name);
 }
 
 type Decoded = {
@@ -229,29 +231,34 @@ function footScale(segments: Segment[], params: BodyParams, side: "L" | "R"): { 
 }
 
 /** Narrowed end radii for the forearm and shin tubes, keyed by segment name. */
-export function seamTapers(segments: Segment[], params: BodyParams): Map<string, SeamTaper> {
+export function seamTapers(segments: Segment[], params: BodyParams, choice: PartChoice = { hands: true, feet: true }): Map<string, SeamTaper> {
   const out = new Map<string, SeamTaper>();
   const hand = decode(MH_HAND_L).meta;
   const foot = decode(MH_FOOT_L).meta;
   for (const side of ["L", "R"] as const) {
     const s = handScale(segments, side);
     // Forearm tubes run along X: rx is across the palm (world Z), rz is its thickness (world Y).
-    out.set(`lowerArm.${side}`, { rx: seam(hand, "halfZ") * s * 1.04, rz: seam(hand, "halfY") * s * 1.04 });
+    if (choice.hands) out.set(`lowerArm.${side}`, { rx: seam(hand, "halfZ") * s * 1.04, rz: seam(hand, "halfY") * s * 1.04 });
     const f = footScale(segments, params, side);
     // Shin tubes run down -Y: rx is world X, rz is world Z.
-    out.set(`lowerLeg.${side}`, { rx: seam(foot, "halfX") * f.x * 1.04, rz: seam(foot, "halfZ") * f.z * 1.04 });
+    if (choice.feet) out.set(`lowerLeg.${side}`, { rx: seam(foot, "halfX") * f.x * 1.04, rz: seam(foot, "halfZ") * f.z * 1.04 });
   }
   return out;
 }
 
 /** Hands and feet for a figure, placed in figure space at the T-pose. */
-export function makeHumanParts(segments: Segment[], params: BodyParams, boneIndex: Map<string, number>): PlacedPart[] {
+export function makeHumanParts(
+  segments: Segment[],
+  params: BodyParams,
+  boneIndex: Map<string, number>,
+  choice: PartChoice = { hands: true, feet: true },
+): PlacedPart[] {
   const hand = decode(MH_HAND_L);
   const foot = decode(MH_FOOT_L);
   const parts: PlacedPart[] = [];
   for (const side of ["L", "R"] as const) {
     const h = seg(segments, `hand.${side}`);
-    if (h) {
+    if (h && choice.hands) {
       const s = handScale(segments, side);
       parts.push(
         place(hand, side === "L" ? "handL" : "handR", side, boneIndex, (x, y, z, out) => {
@@ -262,7 +269,7 @@ export function makeHumanParts(segments: Segment[], params: BodyParams, boneInde
       );
     }
     const f = seg(segments, `foot.${side}`);
-    if (f) {
+    if (f && choice.feet) {
       const k = footScale(segments, params, side);
       parts.push(
         place(foot, side === "L" ? "footL" : "footR", side, boneIndex, (x, y, z, out) => {

@@ -5,8 +5,8 @@ import { POSE_PRESETS, jointGroup, jointLabel, jointNames, limitsFor } from "../
 import { FACE_GROUPS, FACE_PRESETS, faceGroupOf } from "../face.ts";
 import { RESOLUTIONS, snapResolution } from "../resolution.ts";
 import { heightLimits } from "../proportions.ts";
-import { BODY_MODELS, normalizeBodyModel } from "../bodyParts.ts";
-import type { BodyModel, BodyParams, FaceShape, FigureData, GizmoTool, HandPreset, PropData, PropKind, ToePreset } from "../types.ts";
+import { partChoice } from "../bodyParts.ts";
+import type { BodyParams, FaceShape, FigureData, GizmoTool, HandPreset, PropData, PropKind, ToePreset } from "../types.ts";
 import type { ReferenceOverlay } from "../reference.ts";
 
 const HANDS: { id: HandPreset; label: string }[] = [
@@ -738,27 +738,21 @@ function PosePanel({
           ))}
         </select>
       </label>
-      <label className="flex min-h-11 items-center gap-2 text-sm" title="On builds a heel and a joint for each toe. Off is the original single-bone foot, which is the safer plate for ComfyUI.">
+      <label className="flex min-h-11 items-center gap-2 text-sm" title="On draws the MakeHuman feet and adds a heel and a joint for each toe. Off is the original single-bone tube foot, which is the safer plate for ComfyUI.">
         <input
           type="checkbox"
-          checked={figure.detailedFeet === true}
+          checked={partChoice(figure).feet}
           onChange={(e) => engine.setDetailedFeet(figure.id, e.target.checked)}
         />
         Detailed feet
       </label>
-      <label className="text-xs text-muted" title="The surface the figure is drawn with. The skeleton, pose and OpenPose output are the same for every choice.">
-        Hands &amp; feet
-        <select
-          className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-2 text-sm text-fg"
-          value={normalizeBodyModel(figure.bodyModel)}
-          onChange={(e) => engine.setBodyModel(figure.id, e.target.value as BodyModel)}
-        >
-          {BODY_MODELS.map((m) => (
-            <option key={m.id} value={m.id} title={m.title}>
-              {m.name}
-            </option>
-          ))}
-        </select>
+      <label className="flex min-h-11 items-center gap-2 text-sm" title="On draws the MakeHuman hands. Off is the original tube hands.">
+        <input
+          type="checkbox"
+          checked={partChoice(figure).hands}
+          onChange={(e) => engine.setDetailedHands(figure.id, e.target.checked)}
+        />
+        Detailed hands
       </label>
       <label className="flex min-h-11 items-center gap-2 text-sm" title="Draw the face landmarks on this figure in the main view. Off keeps the plain head. The Face tab edits them either way.">
         <input

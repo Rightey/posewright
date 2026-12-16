@@ -1,7 +1,6 @@
 import { NEUTRAL_FACE, emptyFaceOffsets } from "./face.ts";
 import { v3, type BodyParams, type ExportSettings, type FigureData, type GizmoTool, type PropData, type PropKind, type SceneState, type Vec3 } from "./types.ts";
 import { clampParams } from "./proportions.ts";
-import { DEFAULT_BODY_MODEL } from "./bodyParts.ts";
 import { poseById, writeHand, type Pose } from "./pose.ts";
 
 export const FIGURE_CAP = 8;
@@ -87,7 +86,7 @@ export function makeFigure(index: number, presetId = "adult-f"): FigureData {
     ikTargets: { ...ZERO_TARGETS, handL: v3(), handR: v3(), footL: v3(), footR: v3(), head: v3(), pelvis: v3() },
     pelvisOffset: v3(),
     detailedFeet: false,
-    bodyModel: DEFAULT_BODY_MODEL,
+    detailedHands: true,
     detailedHead: false,
     face: { ...NEUTRAL_FACE },
     faceOffsets: emptyFaceOffsets(),

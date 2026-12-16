@@ -55,8 +55,8 @@ import {
   scalePropSize,
   stamp,
 } from "./state.ts";
-import { normalizeBodyModel } from "./bodyParts.ts";
-import type { BodyModel, BodyParams, CameraMode, FaceShape, FigureData, GizmoTool, HandPreset, PropData, PropKind, SceneState, ToePreset, Vec3 } from "./types.ts";
+import { partChoice } from "./bodyParts.ts";
+import type { BodyParams, CameraMode, FaceShape, FigureData, GizmoTool, HandPreset, PropData, PropKind, SceneState, ToePreset, Vec3 } from "./types.ts";
 import { zipBlob, type ZipItem } from "./zip.ts";
 
 /** Offscreen targets are linear, so keep the sRGB byte values we want in the PNG. */
@@ -698,8 +698,11 @@ export class PoserEngine {
 
   setDetailedFeet(id: string, on: boolean) {
     const view = this.views.find((v) => v.data.id === id);
-    if (!view || view.data.detailedFeet === on) return;
+    if (!view || partChoice(view.data).feet === on) return;
     this.pushHistory();
+    // Settle any old dropdown value first, so changing the feet leaves the hands as they were shown.
+    view.data.detailedHands = partChoice(view.data).hands;
+    delete view.data.bodyModel;
     view.data.detailedFeet = on;
     view.rebuild(true);
     if (this.state.selection.figureId === id && this.state.selection.bone && !view.bones.has(this.state.selection.bone)) {
@@ -709,13 +712,15 @@ export class PoserEngine {
     this.touch();
   }
 
-  /** Swaps the figure's surface (tube or MakeHuman hands and feet). Bones and pose are untouched. */
-  setBodyModel(id: string, model: BodyModel) {
+  /** Switches between the classic tube hands and the MakeHuman hands. Bones and pose are untouched. */
+  setDetailedHands(id: string, on: boolean) {
     const view = this.views.find((v) => v.data.id === id);
-    const next = normalizeBodyModel(model);
-    if (!view || normalizeBodyModel(view.data.bodyModel) === next) return;
+    if (!view || partChoice(view.data).hands === on) return;
     this.pushHistory();
-    view.data.bodyModel = next;
+    // Settle any old dropdown value first, so changing the hands leaves the feet as they were shown.
+    view.data.detailedFeet = partChoice(view.data).feet;
+    delete view.data.bodyModel;
+    view.data.detailedHands = on;
     view.rebuild(true);
     view.updateSkeleton(this.state.jointLimits, null);
     this.touch();
@@ -767,9 +772,13 @@ export class PoserEngine {
   }
 
   private normalizeFigure(fig: FigureData) {
-    fig.detailedFeet = fig.detailedFeet === true;
+    // Map older files (old dropdown value, detailedBody flag) onto the two checkboxes, then drop the old fields.
+    const choice = partChoice(fig);
+    fig.detailedHands = choice.hands;
+    fig.detailedFeet = choice.feet;
+    delete fig.bodyModel;
+    delete (fig as FigureData & { detailedBody?: unknown }).detailedBody;
     fig.detailedHead = fig.detailedHead === true;
-    fig.bodyModel = normalizeBodyModel(fig.bodyModel);
     const turn = fig.rotation;
     if (turn && Number.isFinite(turn.x) && Number.isFinite(turn.y) && Number.isFinite(turn.z)) {
       fig.rotation = { x: turn.x, y: turn.y, z: turn.z };
@@ -2215,9 +2224,9 @@ export class PoserEngine {
       ik: fig.ik,
       ikTargets: fig.ikTargets,
       pelvisOffset: fig.pelvisOffset,
-      detailedFeet: fig.detailedFeet === true,
+      detailedFeet: partChoice(fig).feet,
+      detailedHands: partChoice(fig).hands,
       detailedHead: fig.detailedHead === true,
-      bodyModel: normalizeBodyModel(fig.bodyModel),
       face: clampFace(fig.face),
       faceOffsets: clampFaceOffsets(fig.faceOffsets),
       faceMirror: fig.faceMirror !== false,
@@ -2260,8 +2269,9 @@ export class PoserEngine {
       ikTargets?: FigureData["ikTargets"];
       pelvisOffset?: FigureData["pelvisOffset"];
       detailedFeet?: boolean;
+      detailedHands?: boolean;
       detailedHead?: boolean;
-      bodyModel?: BodyModel;
+      bodyModel?: string;
       face?: FigureData["face"];
       faceOffsets?: FigureData["faceOffsets"];
       faceMirror?: boolean;
@@ -2284,9 +2294,17 @@ export class PoserEngine {
     if (typeof data.name === "string" && data.name.trim()) view.data.name = data.name.slice(0, 40);
     if (typeof data.ik === "boolean") view.data.ik = data.ik;
     if (data.ikTargets) view.data.ikTargets = data.ikTargets;
-    if (typeof data.detailedFeet === "boolean") view.data.detailedFeet = data.detailedFeet;
+    if (typeof data.detailedFeet === "boolean" || typeof data.detailedHands === "boolean" || typeof data.bodyModel === "string") {
+      const choice = partChoice({
+        detailedHands: data.detailedHands ?? (typeof data.bodyModel === "string" ? undefined : partChoice(view.data).hands),
+        detailedFeet: typeof data.detailedFeet === "boolean" ? data.detailedFeet : partChoice(view.data).feet,
+        bodyModel: data.bodyModel ?? (typeof data.detailedHands === "boolean" ? undefined : view.data.bodyModel),
+      });
+      view.data.detailedHands = choice.hands;
+      view.data.detailedFeet = choice.feet;
+      delete view.data.bodyModel;
+    }
     if (typeof data.detailedHead === "boolean") view.data.detailedHead = data.detailedHead;
-    if (typeof data.bodyModel === "string") view.data.bodyModel = normalizeBodyModel(data.bodyModel);
     if (data.face) view.data.face = clampFace(data.face);
     if (data.faceOffsets) view.data.faceOffsets = clampFaceOffsets(data.faceOffsets);
     if (typeof data.faceMirror === "boolean") view.data.faceMirror = data.faceMirror;

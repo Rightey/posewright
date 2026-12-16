@@ -4,7 +4,7 @@ Posewright embeds meshes derived from MakeHuman so that the app keeps working of
 
 | File | What it holds | Used by |
 | --- | --- | --- |
-| `src/poser/makehumanParts.data.ts` | Left hand and left foot (the right side is mirrored at runtime) | "Hands & feet: MakeHuman" (the default); the rest of the figure is the tube body |
+| `src/poser/makehumanParts.data.ts` | Left hand and left foot (the right side is mirrored at runtime) | "Detailed hands" (on by default) and "Detailed feet" (off by default, which also adds the toe joints); the rest of the figure is the tube body |
 
 ## Source and license
 
@@ -26,3 +26,5 @@ The generator scripts are in `tools/makehuman/` (Python 3 with numpy, scipy, tri
 
 - The hand's finger bones fan out wider than the natural mesh. In views from above or below, OpenPose finger points sit up to about 2 cm sideways from the mesh fingers (index outward, pinky outward). Front and side views line up.
 - The toe pivots are about 1 cm off the MakeHuman toe knuckles.
+- Older scenes saved with the "Hands & feet" dropdown set to "Tube (original)" load with both checkboxes off, so they keep their tube hands and feet.
+- Older scenes saved with the dropdown on "MakeHuman hands & feet" and Detailed feet off load with Detailed hands on and Detailed feet off, so they now show the classic tube feet instead of MakeHuman feet without toe joints.

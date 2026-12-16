@@ -11,7 +11,7 @@ import { mirrorPose, jointNames, jointsToPose, poseToJoints, nearestEuler, limit
 import { projectToPixel } from "./project.ts";
 import { headLength, layoutFigure, statureOf, footHeel, footSize, TOE_DIGITS } from "./proportions.ts";
 import { buildFigureGeometry, type PartRanges } from "./mesh.ts";
-import { normalizeBodyModel, replacedByParts } from "./bodyParts.ts";
+import { partChoice, replacedByFeet, replacedByHands } from "./bodyParts.ts";
 import { exportCameraFit, snapResolution } from "./resolution.ts";
 import { BODY_PRESETS, clone, defaultScene, FIGURE_CAP, FIGURE_COLORS, makeFigure, makeProp, normalizeProp, objectNudgeAxis, scalePropSize } from "./state.ts";
 import { propGeometry } from "./prop.ts";
@@ -714,7 +714,7 @@ describe("makehuman hands and feet", () => {
   it("decodes, places and mirrors the parts in the figure mesh", () => {
     const segs = layoutFigure(adult, true);
     const index = boneIndexFor(segs);
-    const geom = buildFigureGeometry(segs, adult, index, "makehuman-hands-feet");
+    const geom = buildFigureGeometry(segs, adult, index, { hands: true, feet: true });
     const ranges = geom.userData.partRanges as PartRanges;
     assert.deepEqual(Object.keys(ranges).sort(), ["footL", "footR", "handL", "handR"]);
     const hl = centroid(geom, ranges.handL!);
@@ -742,10 +742,31 @@ describe("makehuman hands and feet", () => {
     }
   });
 
+  it("keeps the hands and feet independent", () => {
+    const segs = layoutFigure(adult, true);
+    const index = boneIndexFor(segs);
+    const keys = (hands: boolean, feet: boolean) =>
+      Object.keys(buildFigureGeometry(segs, adult, index, { hands, feet }).userData.partRanges as PartRanges).sort();
+    assert.deepEqual(keys(true, false), ["handL", "handR"]);
+    assert.deepEqual(keys(false, true), ["footL", "footR"]);
+    assert.deepEqual(keys(false, false), []);
+  });
+
+  it("maps older files onto the two checkboxes", () => {
+    assert.deepEqual(partChoice({}), { hands: true, feet: false });
+    assert.deepEqual(partChoice({ bodyModel: "makehuman-hands-feet", detailedFeet: true }), { hands: true, feet: true });
+    assert.deepEqual(partChoice({ bodyModel: "tube", detailedFeet: true }), { hands: false, feet: false });
+    assert.deepEqual(partChoice({ bodyModel: "tube", detailedHands: true, detailedFeet: true }), { hands: true, feet: false });
+    assert.deepEqual(partChoice({ detailedHands: false, detailedFeet: true }), { hands: false, feet: true });
+    const fig = makeFigure(1, "adult-m");
+    assert.equal(fig.detailedHands, true);
+    assert.equal(fig.detailedFeet, false);
+  });
+
   it("binds the toes to the foot when the toe joints are off", () => {
     const segs = layoutFigure(adult, false);
     const index = boneIndexFor(segs);
-    const geom = buildFigureGeometry(segs, adult, index, "makehuman-hands-feet");
+    const geom = buildFigureGeometry(segs, adult, index, { hands: true, feet: true });
     const ranges = geom.userData.partRanges as PartRanges;
     const si = geom.getAttribute("skinIndex");
     const sw = geom.getAttribute("skinWeight");
@@ -760,16 +781,15 @@ describe("makehuman hands and feet", () => {
     for (const n of used) assert.ok(["foot.L", "lowerLeg.L"].includes(n), n);
   });
 
-  it("keeps the tube body when asked, and skips the replaced tubes otherwise", () => {
+  it("keeps the tube hands and feet when asked, and skips the replaced tubes otherwise", () => {
     const segs = layoutFigure(adult, true);
     const index = boneIndexFor(segs);
     const tube = buildFigureGeometry(segs, adult, index);
     assert.deepEqual(tube.userData.partRanges, {});
-    assert.equal(normalizeBodyModel(undefined), "makehuman-hands-feet");
-    assert.equal(normalizeBodyModel("tube"), "tube");
-    assert.ok(replacedByParts("index3.R") && replacedByParts("hallux2.L") && replacedByParts("foot.L"));
-    assert.ok(!replacedByParts("lowerArm.L") && !replacedByParts("lowerLeg.R"));
-    const mh = buildFigureGeometry(segs, adult, index, "makehuman-hands-feet");
+    assert.ok(replacedByHands("index3.R") && replacedByHands("hand.L") && !replacedByHands("foot.L"));
+    assert.ok(replacedByFeet("hallux2.L") && replacedByFeet("foot.L") && !replacedByFeet("hand.R"));
+    assert.ok(!replacedByHands("lowerArm.L") && !replacedByFeet("lowerLeg.R"));
+    const mh = buildFigureGeometry(segs, adult, index, { hands: true, feet: true });
     assert.ok(mh.getAttribute("position").count < tube.getAttribute("position").count * 2);
   });
 
@@ -779,9 +799,9 @@ describe("makehuman hands and feet", () => {
     cam.lookAt(0, 0.9, 0);
     cam.updateMatrixWorld(true);
     const rc = new Raycaster();
-    const sample = (model: "tube" | "makehuman-hands-feet", detailed: boolean) => {
+    const sample = (hands: boolean, detailed: boolean) => {
       const fig = makeFigure(1, "adult-f");
-      fig.bodyModel = model;
+      fig.detailedHands = hands;
       fig.detailedFeet = detailed;
       writeHand(fig.pose, "L", "fist");
       const view = new FigureView(fig);
@@ -789,16 +809,18 @@ describe("makehuman hands and feet", () => {
       return { view, json: openPoseJson([view.samplePose(cam, 768, 768, false, rc)], 768, 768, true) };
     };
     for (const detailed of [false, true]) {
-      const a = sample("tube", detailed);
-      const b = sample("makehuman-hands-feet", detailed);
+      const a = sample(false, detailed);
+      const b = sample(true, detailed);
       assert.equal(a.json, b.json);
-      // Simple feet stand at the floor. Relaxed toes curl the MakeHuman toe pads about a centimeter
+      // Tube feet stand at the floor. Relaxed toes curl the MakeHuman toe pads about a centimeter
       // below it, and soleY reports that real low point so snap-to-ground lifts the figure.
+      // The sole depends on the feet only, not on the hands.
+      assert.equal(a.view.soleY(), b.view.soleY());
+      if (!detailed) assert.ok(Math.abs(a.view.soleY()) < 0.01, "tube sole " + a.view.soleY());
       const sole = b.view.soleY();
-      assert.ok(detailed ? sole < 0 && sole > -0.02 : Math.abs(sole) < 0.004, `sole ${sole}`);
+      assert.ok(detailed ? sole < 0 && sole > -0.02 : Math.abs(sole) < 0.01, "sole " + sole);
       assert.ok(Number.isFinite(b.view.surfaceMinY()));
     }
-    assert.equal(makeFigure(1, "adult-m").bodyModel, "makehuman-hands-feet");
   });
 
 });

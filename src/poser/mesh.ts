@@ -5,12 +5,13 @@ import {
   Uint16BufferAttribute,
   Vector3,
 } from "three";
-import type { BodyModel, BodyParams } from "./types.ts";
+import type { BodyParams } from "./types.ts";
 import {
   makeHumanParts,
-  replacedByParts,
+  replacedByFeet,
+  replacedByHands,
   seamTapers,
-  usesMakeHumanParts,
+  type PartChoice,
   type PlacedPart,
   type SeamTaper,
 } from "./bodyParts.ts";
@@ -191,16 +192,17 @@ export function buildFigureGeometry(
   segments: Segment[],
   params: BodyParams,
   boneIndex: Map<string, number>,
-  model: BodyModel = "tube",
+  choice: PartChoice = { hands: false, feet: false },
 ): BufferGeometry {
   const b = new Builder();
   const byName = new Map(segments.map((s) => [s.name, s]));
-  const parts = usesMakeHumanParts(model);
-  const tapers = parts ? seamTapers(segments, params) : new Map<string, SeamTaper>();
+  const parts = choice.hands || choice.feet;
+  const tapers = parts ? seamTapers(segments, params, choice) : new Map<string, SeamTaper>();
   for (const seg of segments) {
     const bone = boneIndex.get(seg.name);
     if (bone === undefined) continue;
-    if (parts && replacedByParts(seg.name)) continue;
+    if (choice.hands && replacedByHands(seg.name)) continue;
+    if (choice.feet && replacedByFeet(seg.name)) continue;
     const parent = seg.parent ? (boneIndex.get(seg.parent) ?? -1) : -1;
     if (seg.kind === "ellipsoid") {
       const center = new Vector3(
@@ -242,11 +244,11 @@ export function buildFigureGeometry(
 
   const ranges: PartRanges = {};
   if (parts) {
-    for (const p of makeHumanParts(segments, params, boneIndex)) ranges[p.key] = b.part(p);
+    for (const p of makeHumanParts(segments, params, boneIndex, choice)) ranges[p.key] = b.part(p);
   }
 
   for (const seg of segments) {
-    if (parts) break;
+    if (choice.feet) break;
     if (!seg.name.startsWith("foot.")) continue;
     const bone = boneIndex.get(seg.name);
     const heel = footHeel(seg);
