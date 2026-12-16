@@ -31,6 +31,14 @@ import { mirrorPose, POSE_PRESETS, writeHand, writeToes, composedEuler, clampEul
 import { canvasToRgb, embedPngText, linearRgbToSrgb, pngBlob, readPngText, rgbaToRgb, SCENE_PNG_KEY } from "./png.ts";
 import { animaOutline } from "./outline.ts";
 import { exportCameraFit, snapResolution } from "./resolution.ts";
+import {
+  clampReference,
+  defaultReference,
+  normalizeReference,
+  referenceRect,
+  type ReferenceOverlay,
+  type ReferenceSettings,
+} from "./reference.ts";
 import { clampParams, headLength } from "./proportions.ts";
 import {
   BODY_PRESETS,
@@ -164,6 +172,13 @@ export class PoserEngine {
   private depthScratch = new Vector3();
   /** Close-up face editor. Shows landmarks even when the figure's head is simple. */
   private faceEdit = false;
+  /** Reference photo. A DOM layer, kept out of SceneState so undo and exports never see it. */
+  private reference: ReferenceOverlay = defaultReference();
+  private refClip: HTMLDivElement;
+  private refImg: HTMLImageElement;
+  private refSize = { w: 0, h: 0 };
+  private refToken = 0;
+  private liveTransparent = false;
 
   constructor(host: HTMLElement) {
     this.host = host;
@@ -174,7 +189,9 @@ export class PoserEngine {
     this.camera = new PerspectiveCamera(50, 1, 0.05, 80);
     this.camera.position.set(1.55, 1.22, 3.15);
 
-    this.renderer = new WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true });
+    // Alpha stays on so a reference photo behind the figures can show through. The clear alpha is 1 otherwise.
+    this.renderer = new WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+    this.renderer.setClearColor(0x000000, 1);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.outputColorSpace = SRGBColorSpace;
     this.renderer.toneMapping = ACESFilmicToneMapping;
@@ -189,6 +206,21 @@ export class PoserEngine {
     this.exporter.outputColorSpace = LinearSRGBColorSpace;
     this.exporter.setPixelRatio(1);
     this.exporter.toneMapping = 0;
+
+    this.refClip = document.createElement("div");
+    this.refClip.className = "pointer-events-none absolute overflow-hidden";
+    this.refClip.style.display = "none";
+    this.refClip.setAttribute("aria-hidden", "true");
+    this.refImg = document.createElement("img");
+    this.refImg.alt = "";
+    this.refImg.draggable = false;
+    this.refImg.className = "absolute max-w-none";
+    this.refImg.addEventListener("load", () => {
+      this.refSize = { w: this.refImg.naturalWidth, h: this.refImg.naturalHeight };
+      this.layoutReference();
+    });
+    this.refClip.appendChild(this.refImg);
+    host.appendChild(this.refClip);
 
     this.overlay = document.createElement("canvas");
     this.overlay.className = "pointer-events-none absolute inset-0 h-full w-full";
@@ -262,6 +294,8 @@ export class PoserEngine {
     canvas.addEventListener("pointerup", this.onPointerUp);
     canvas.addEventListener("pointermove", this.onPointerMove);
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    host.addEventListener("dragover", this.onDragOver);
+    host.addEventListener("drop", this.onDrop);
     canvas.addEventListener("click", () => {
       if (this.mode === "fly") canvas.requestPointerLock();
     });
@@ -283,6 +317,109 @@ export class PoserEngine {
 
   getSnapshot(): Snap {
     return this.snapshot;
+  }
+
+  getReference(): ReferenceOverlay {
+    return this.reference;
+  }
+
+  /** Load a photo from the file picker or a drop. It is read in the browser and never uploaded. */
+  async loadReference(file: File): Promise<boolean> {
+    if (!file.type.startsWith("image/")) return false;
+    const token = ++this.refToken;
+    const src = await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    });
+    if (!src || token !== this.refToken) return false;
+    this.setReferenceImage(src, file.name);
+    return true;
+  }
+
+  private setReferenceImage(src: string, name: string) {
+    this.reference = { ...this.reference, src, name, visible: true };
+    this.refSize = { w: 0, h: 0 };
+    this.refImg.src = src;
+    this.layoutReference();
+    this.emit();
+  }
+
+  setReference(patch: Partial<ReferenceSettings>) {
+    this.reference = clampReference({ ...this.reference, ...patch });
+    this.layoutReference();
+    this.emit();
+  }
+
+  /** Back to contain-fit, centred, not flipped. Opacity and the front/behind choice stay. */
+  resetReferencePlacement() {
+    this.reference = { ...this.reference, scale: 1, offsetX: 0, offsetY: 0, flipX: false };
+    this.layoutReference();
+    this.emit();
+  }
+
+  clearReference() {
+    this.refToken++;
+    this.reference = { ...this.reference, src: null, name: "" };
+    this.refImg.removeAttribute("src");
+    this.refSize = { w: 0, h: 0 };
+    this.layoutReference();
+    this.emit();
+  }
+
+  private onDragOver = (e: DragEvent) => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  private onDrop = (e: DragEvent) => {
+    const file = Array.from(e.dataTransfer?.files ?? []).find((f) => f.type.startsWith("image/"));
+    if (!file) return;
+    e.preventDefault();
+    void this.loadReference(file);
+  };
+
+  /**
+   * Place the photo on the export crop. Behind the figures it sits under the
+   * WebGL canvas, in front it sits over the canvas and under the crop frame.
+   */
+  private layoutReference() {
+    const ref = this.reference;
+    const show = !!ref.src && ref.visible;
+    const behind = show && !ref.inFront;
+    if (behind !== this.liveTransparent) {
+      this.liveTransparent = behind;
+      this.renderer.setClearAlpha(behind ? 0 : 1);
+    }
+    if (!show) {
+      this.refClip.style.display = "none";
+      return;
+    }
+    const fit = exportCameraFit(
+      Math.max(1, this.host.clientWidth),
+      Math.max(1, this.host.clientHeight),
+      this.state.export.width,
+      this.state.export.height,
+      this.camera.fov,
+    );
+    const clip = this.refClip.style;
+    clip.display = "block";
+    clip.left = `${fit.x}px`;
+    clip.top = `${fit.y}px`;
+    clip.width = `${fit.w}px`;
+    clip.height = `${fit.h}px`;
+    if (ref.inFront) this.host.insertBefore(this.refClip, this.overlay);
+    else this.host.insertBefore(this.refClip, this.renderer.domElement);
+    const r = referenceRect({ x: 0, y: 0, w: fit.w, h: fit.h }, this.refSize.w, this.refSize.h, ref);
+    const img = this.refImg.style;
+    img.left = `${r.x}px`;
+    img.top = `${r.y}px`;
+    img.width = `${r.w}px`;
+    img.height = `${r.h}px`;
+    img.opacity = String(ref.opacity);
+    img.transform = ref.flipX ? "scaleX(-1)" : "";
   }
 
   subscribe(fn: () => void): () => void {
@@ -1044,6 +1181,7 @@ export class PoserEngine {
     this.crop.style.top = `${fit.y}px`;
     this.crop.style.width = `${fit.w}px`;
     this.crop.style.height = `${fit.h}px`;
+    this.layoutReference();
   }
 
   private tick(now: number) {
@@ -1062,6 +1200,12 @@ export class PoserEngine {
     this.presentLiveView();
     this.updateCrop();
     this.drawViewportOverlay();
+    if (this.liveTransparent) {
+      // Let the photo behind show through the backdrop and the floor.
+      this.scene.background = null;
+      this.ground.visible = false;
+      this.grid.visible = false;
+    }
     this.renderer.render(this.scene, this.camera);
     if (this.cameraDirty && !this.previewRunning) {
       this.cameraDirty = false;
@@ -1962,10 +2106,15 @@ export class PoserEngine {
   }
 
   async saveScene() {
-    const payload = { version: 1, state: this.state, camera: this.cameraBlob() };
+    const payload = { version: 1, state: this.state, camera: this.cameraBlob(), reference: this.savedReference() };
     const png = new Uint8Array(await (await this.exportPng("model")).arrayBuffer());
     const withScene = embedPngText(png, SCENE_PNG_KEY, JSON.stringify(payload));
     downloadBlob(new Blob([withScene as BlobPart], { type: "image/png" }), `posewright-scene-${stamp()}.png`);
+  }
+
+  private savedReference(): (ReferenceSettings & { src: string; name: string }) | null {
+    const { src, ...rest } = this.reference;
+    return src ? { ...rest, src } : null;
   }
 
   async loadScene(file: File) {
@@ -1973,7 +2122,7 @@ export class PoserEngine {
     const isPng = buf.length > 8 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71;
     const embedded = isPng ? readPngText(buf, SCENE_PNG_KEY) : null;
     if (isPng && !embedded) throw new Error("That PNG has no Posewright scene.");
-    let data: { version: number; state: SceneState; camera?: ReturnType<PoserEngine["cameraBlob"]> };
+    let data: { version: number; state: SceneState; camera?: ReturnType<PoserEngine["cameraBlob"]>; reference?: unknown };
     try {
       data = JSON.parse(embedded ?? new TextDecoder().decode(buf));
     } catch {
@@ -2004,6 +2153,18 @@ export class PoserEngine {
     for (const prop of this.state.props ?? []) this.attachProp(prop);
     this.nextId = Math.max(0, ...this.ids()) + 1;
     if (data.camera) this.applyCamera(data.camera);
+    this.refToken++;
+    const saved = normalizeReference(data.reference);
+    if (saved?.src) {
+      this.reference = saved;
+      this.refSize = { w: 0, h: 0 };
+      this.refImg.src = saved.src;
+    } else {
+      this.reference = { ...this.reference, src: null, name: "" };
+      this.refImg.removeAttribute("src");
+      this.refSize = { w: 0, h: 0 };
+    }
+    this.layoutReference();
     this.touch();
   }
 
@@ -2281,6 +2442,8 @@ export class PoserEngine {
     window.clearTimeout(this.previewTimer);
     window.removeEventListener("keydown", this.onKeyDown);
     window.removeEventListener("keyup", this.onKeyUp);
+    this.host.removeEventListener("dragover", this.onDragOver);
+    this.host.removeEventListener("drop", this.onDrop);
     this.renderer.dispose();
     this.exporter.dispose();
     this.orbit.dispose();

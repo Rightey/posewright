@@ -66,6 +66,12 @@ Rest is a T-pose. Joints are XYZ Euler degrees in that frame (see the comment at
 
 Turn **Body mesh** off to draw sticks and joint dots instead of the skinned body. That skips the mesh on the GPU, which helps a slow machine. Exports still render the solid body.
 
+## Reference photo
+
+The **Figures** tab has a **Reference photo** section at the bottom. **Load photo** opens a picture, or drop an image file onto the view. The photo is fitted inside the export frame (the crop) and centred. **Opacity**, **Scale**, **Offset X**, and **Offset Y** adjust it, **Flip** mirrors it left to right, **Hide**/**Show** toggles it, and **Fit** puts it back to the fitted, centred placement. **Behind** (the default) puts the photo under the figures; while it shows there, the backdrop and floor are hidden in the live view so the photo can be seen. **In front** draws it over the figures. **Remove** clears it.
+
+The photo is a layer in the page, not part of the 3D scene, so it never appears in any export or in the preview strip. It is read in the browser and never uploaded. **Save scene** stores the photo and its settings inside the scene PNG, and **Load scene** brings them back.
+
 Built-in poses: T-pose, A-pose, standing, walking, running, sitting, crouching, arms raised, fighting stance, toe touch. Hand presets: open, relaxed, fist, point, grip. With detailed feet on, toe presets are straight, relaxed, and curl. Toe curl is the X axis on both feet. Positive X on the lower torso, mid torso, and chest all pitch forward; share a deep bend across them.
 
 To add a pose, append an entry to `POSE_PRESETS` in `src/poser/pose.ts`. To add a body type, append to `BODY_PRESETS` in `src/poser/state.ts`.
