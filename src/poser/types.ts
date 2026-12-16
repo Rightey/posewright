@@ -73,6 +73,22 @@ export type FigureData = {
   faceMirror: boolean;
 };
 
+export type PropKind = "box" | "sphere" | "cylinder" | "pyramid";
+
+/** A prop has no skeleton. Size is meters on X, Y, and Z. Y is up. */
+export type PropData = {
+  id: string;
+  name: string;
+  kind: PropKind;
+  color: string;
+  visible: boolean;
+  position: Vec3;
+  rotation: EulerDeg;
+  size: Vec3;
+  /** When true, a change to one axis scales the other two by the same amount. */
+  uniform?: boolean;
+};
+
 export type CameraMode = "orbit" | "fly";
 export type GizmoTool = "translate" | "rotate" | "scale";
 
@@ -93,7 +109,9 @@ export type ExportSettings = {
 
 export type SceneState = {
   figures: FigureData[];
-  selection: { figureId: string | null; bone: string | null; facePoint?: number | null };
+  /** Boxes, spheres, cylinders, and pyramids. Absent in scenes saved before props existed. */
+  props?: PropData[];
+  selection: { figureId: string | null; bone: string | null; facePoint?: number | null; propId?: string | null };
   tool: GizmoTool;
   jointLimits: boolean;
   showJoints: boolean;

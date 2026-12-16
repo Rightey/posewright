@@ -1,9 +1,11 @@
 import { NEUTRAL_FACE, emptyFaceOffsets } from "./face.ts";
-import { v3, type BodyParams, type ExportSettings, type FigureData, type SceneState } from "./types.ts";
+import { v3, type BodyParams, type ExportSettings, type FigureData, type GizmoTool, type PropData, type PropKind, type SceneState, type Vec3 } from "./types.ts";
 import { clampParams } from "./proportions.ts";
 import { poseById, writeHand, type Pose } from "./pose.ts";
 
-export const FIGURE_COLORS = ["#3ecfb2", "#e0a045", "#d4654f", "#7aa2d4"];
+export const FIGURE_CAP = 8;
+
+export const FIGURE_COLORS = ["#3ecfb2", "#e0a045", "#d4654f", "#7aa2d4", "#6cbf6a", "#c47ad4", "#e58ab0", "#d4c45a"];
 
 export const BODY_PRESETS: { id: string; name: string; params: BodyParams }[] = [
   {
@@ -91,10 +93,72 @@ export function makeFigure(index: number, presetId = "adult-f"): FigureData {
   };
 }
 
+export const PROP_COLORS = ["#9a8f84", "#6e7c86", "#8d7358", "#5c6b62"];
+
+const PROP_SIZE: Record<PropKind, { x: number; y: number; z: number }> = {
+  box: { x: 0.45, y: 0.45, z: 0.45 },
+  sphere: { x: 0.36, y: 0.36, z: 0.36 },
+  cylinder: { x: 0.22, y: 1.1, z: 0.22 },
+  pyramid: { x: 0.5, y: 0.55, z: 0.5 },
+};
+
+export function makeProp(index: number, kind: PropKind, slot = 0): PropData {
+  const size = { ...PROP_SIZE[kind] };
+  const label = kind === "box" ? "Cube" : kind.charAt(0).toUpperCase() + kind.slice(1);
+  return {
+    id: `p${index}`,
+    name: `${label} ${slot + 1}`,
+    kind,
+    color: PROP_COLORS[slot % PROP_COLORS.length],
+    visible: true,
+    position: v3(slot * 0.55, size.y / 2, 0.85),
+    rotation: { x: 0, y: 0, z: 0 },
+    size,
+    uniform: false,
+  };
+}
+
+function axis(n: unknown, fallback: number): number {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return fallback;
+  return Math.min(6, Math.max(0.02, v));
+}
+
+/** Drop a prop that is not one of the four kinds. Old scenes have none. */
+export function normalizeProp(raw: Partial<PropData> | null | undefined, index: number): PropData | null {
+  const kind = raw?.kind;
+  if (kind !== "box" && kind !== "sphere" && kind !== "cylinder" && kind !== "pyramid") return null;
+  const base = makeProp(index, kind, index);
+  return {
+    ...base,
+    id: typeof raw?.id === "string" && raw.id ? raw.id.slice(0, 40) : base.id,
+    name: typeof raw?.name === "string" && raw.name.trim() ? raw.name.slice(0, 40) : base.name,
+    color: typeof raw?.color === "string" && /^#[0-9a-fA-F]{6}$/.test(raw.color) ? raw.color : base.color,
+    visible: raw?.visible !== false,
+    position: {
+      x: Number(raw?.position?.x) || 0,
+      y: Number(raw?.position?.y) || 0,
+      z: Number(raw?.position?.z) || 0,
+    },
+    rotation: {
+      x: Number(raw?.rotation?.x) || 0,
+      y: Number(raw?.rotation?.y) || 0,
+      z: Number(raw?.rotation?.z) || 0,
+    },
+    size: {
+      x: axis(raw?.size?.x, base.size.x),
+      y: axis(raw?.size?.y, base.size.y),
+      z: axis(raw?.size?.z, base.size.z),
+    },
+    uniform: raw?.uniform === true,
+  };
+}
+
 export function defaultScene(): SceneState {
   return {
     figures: [makeFigure(1, "adult-f")],
-    selection: { figureId: "f1", bone: null },
+    props: [],
+    selection: { figureId: "f1", bone: null, propId: null },
     tool: "rotate",
     jointLimits: true,
     showJoints: true,
@@ -122,4 +186,43 @@ export function downloadBlob(blob: Blob, filename: string) {
 
 export function clone<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T;
+}
+
+/**
+ * Joint arrows are Euler: up and down change X, left and right change Y.
+ * Moving or scaling an object uses those keys on the matching axis instead.
+ */
+export function objectNudgeAxis(tool: GizmoTool, axis: "x" | "y" | "z"): "x" | "y" | "z" {
+  if (tool === "rotate" || axis === "z") return axis;
+  if (axis === "x") return "y";
+  if (axis === "y") return "x";
+  return axis;
+}
+
+const PROP_MIN = 0.02;
+const PROP_MAX = 6;
+
+export function clampPropAxis(n: number): number {
+  if (!Number.isFinite(n)) return PROP_MIN;
+  return Math.min(PROP_MAX, Math.max(PROP_MIN, n));
+}
+
+/** One axis, or the same ratio on all three when the proportions are locked. */
+export function scalePropSize(size: Vec3, axis: "x" | "y" | "z", value: number, uniform: boolean): Vec3 {
+  const next = clampPropAxis(value);
+  if (!uniform) return { ...size, [axis]: next };
+  const prev = size[axis];
+  if (!(prev > 0)) return { ...size, [axis]: next };
+  let ratio = next / prev;
+  for (const a of ["x", "y", "z"] as const) {
+    const s = size[a];
+    if (!(s > 0)) continue;
+    if (ratio > 1) ratio = Math.min(ratio, PROP_MAX / s);
+    else ratio = Math.max(ratio, PROP_MIN / s);
+  }
+  return {
+    x: clampPropAxis(size.x * ratio),
+    y: clampPropAxis(size.y * ratio),
+    z: clampPropAxis(size.z * ratio),
+  };
 }

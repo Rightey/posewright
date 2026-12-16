@@ -126,6 +126,92 @@ export function encodePngRGB(width: number, height: number, rgb: Uint8Array): Ui
   return out;
 }
 
+/** Keyword used for the scene JSON stored in a shared PNG, same idea as ComfyUI's workflow chunk. */
+export const SCENE_PNG_KEY = "posewright";
+
+function latin1(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return s;
+}
+
+function itxtPayload(keyword: string, text: string): Uint8Array {
+  const key = new Uint8Array(keyword.length);
+  for (let i = 0; i < keyword.length; i++) key[i] = keyword.charCodeAt(i) & 255;
+  const utf8 = new TextEncoder().encode(text);
+  const data = new Uint8Array(key.length + 5 + utf8.length);
+  data.set(key, 0);
+  let o = key.length;
+  data[o++] = 0;
+  data[o++] = 0;
+  data[o++] = 0;
+  data[o++] = 0;
+  data[o++] = 0;
+  data.set(utf8, o);
+  return data;
+}
+
+function chunkAt(png: Uint8Array, type: string): number {
+  if (png.length < 8 || png[0] !== 137 || png[1] !== 80 || png[2] !== 78 || png[3] !== 71) {
+    throw new Error("Not a PNG");
+  }
+  let o = 8;
+  while (o + 12 <= png.length) {
+    const len = ((png[o] << 24) | (png[o + 1] << 16) | (png[o + 2] << 8) | png[o + 3]) >>> 0;
+    const t = latin1(png.subarray(o + 4, o + 8));
+    if (t === type) return o;
+    if (o + 12 + len > png.length) break;
+    o += 12 + len;
+  }
+  throw new Error(`PNG has no ${type} chunk`);
+}
+
+/** Insert a UTF-8 iTXt chunk before IEND. The picture itself is unchanged. */
+export function embedPngText(png: Uint8Array, keyword: string, text: string): Uint8Array {
+  const at = chunkAt(png, "IEND");
+  const extra = chunk("iTXt", itxtPayload(keyword, text));
+  const out = new Uint8Array(png.length + extra.length);
+  out.set(png.subarray(0, at), 0);
+  out.set(extra, at);
+  out.set(png.subarray(at), at + extra.length);
+  return out;
+}
+
+function textForKeyword(data: Uint8Array, keyword: string, international: boolean): string | null {
+  let end = 0;
+  while (end < data.length && data[end] !== 0) end++;
+  if (end >= data.length || latin1(data.subarray(0, end)) !== keyword) return null;
+  let o = end + 1;
+  if (!international) return new TextDecoder("latin1").decode(data.subarray(o));
+  if (o >= data.length || data[o] !== 0) return null;
+  o += 2;
+  for (let n = 0; n < 2; n++) {
+    while (o < data.length && data[o] !== 0) o++;
+    if (o >= data.length) return null;
+    o++;
+  }
+  return new TextDecoder().decode(data.subarray(o));
+}
+
+/** Read a `tEXt` or uncompressed `iTXt` value. Returns null when the keyword is absent. */
+export function readPngText(png: Uint8Array, keyword: string): string | null {
+  if (png.length < 8 || png[0] !== 137 || png[1] !== 80 || png[2] !== 78 || png[3] !== 71) return null;
+  let o = 8;
+  while (o + 12 <= png.length) {
+    const len = ((png[o] << 24) | (png[o + 1] << 16) | (png[o + 2] << 8) | png[o + 3]) >>> 0;
+    if (o + 12 + len > png.length) return null;
+    const type = latin1(png.subarray(o + 4, o + 8));
+    const data = png.subarray(o + 8, o + 8 + len);
+    if (type === "iTXt" || type === "tEXt") {
+      const text = textForKeyword(data, keyword, type === "iTXt");
+      if (text != null) return text;
+    }
+    if (type === "IEND") break;
+    o += 12 + len;
+  }
+  return null;
+}
+
 export function pngBlob(width: number, height: number, rgb: Uint8Array): Blob {
   const bytes = encodePngRGB(width, height, rgb);
   return new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], {

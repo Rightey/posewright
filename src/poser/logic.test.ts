@@ -6,12 +6,13 @@ import { FACE_GROUPS, FACE_MIRROR, applyFaceOffset, emptyFaceOffsets, faceLandma
 import { fabrik, solveElbow } from "./ik.ts";
 import { flattenKeys, openPoseJson, type PersonPose } from "./openpose.ts";
 import { animaOutline, animaStrokePx } from "./outline.ts";
-import { encodePngRGB, linearRgbToSrgb } from "./png.ts";
-import { mirrorPose, jointNames, jointsToPose, poseToJoints, nearestEuler, limitsFor, POSE_PRESETS } from "./pose.ts";
+import { embedPngText, encodePngRGB, linearRgbToSrgb, readPngText, SCENE_PNG_KEY } from "./png.ts";
+import { mirrorPose, jointNames, jointsToPose, poseToJoints, nearestEuler, limitsFor, POSE_PRESETS, writeHand } from "./pose.ts";
 import { projectToPixel } from "./project.ts";
 import { headLength, layoutFigure, statureOf, footHeel, TOE_DIGITS } from "./proportions.ts";
 import { exportCameraFit, snapResolution } from "./resolution.ts";
-import { clone, defaultScene, makeFigure } from "./state.ts";
+import { clone, defaultScene, FIGURE_CAP, FIGURE_COLORS, makeFigure, makeProp, normalizeProp, objectNudgeAxis, scalePropSize } from "./state.ts";
+import { propGeometry } from "./prop.ts";
 import type { BodyParams } from "./types.ts";
 import { encodeZip } from "./zip.ts";
 
@@ -122,6 +123,21 @@ describe("proportions", () => {
     assert.equal(view.markers.has("hallux1.L"), false);
   });
 
+  it("keeps a muscular thigh from sticking past the pelvis", () => {
+    const segs = layoutFigure(
+      { sex: 1, age: 28, heightCm: 181, mass: 0.55, muscle: 0.88, shoulder: 1.12, hip: 0.96, torso: 1.02, leg: 1 },
+      false,
+    );
+    const hips = segs.find((s) => s.name === "hips");
+    const thigh = segs.find((s) => s.name === "upperLeg.L");
+    const shin = segs.find((s) => s.name === "lowerLeg.L");
+    assert.ok(hips && thigh && shin);
+    const outer = Math.abs(thigh.head.x) + Math.max(thigh.rx0, thigh.rx1);
+    assert.ok(outer < hips.rx0 + 0.02, `thigh outer ${outer} pelvis ${hips.rx0}`);
+    assert.ok(thigh.rx1 <= thigh.rx0 + 0.002);
+    assert.ok(Math.abs(shin.rx0 - thigh.rx1) < 0.002);
+  });
+
   it("splits the torso into lower, mid, and chest", () => {
     const segs = layoutFigure(adult);
     const byName = new Map(segs.map((s) => [s.name, s]));
@@ -227,6 +243,40 @@ describe("resolution", () => {
   });
 });
 
+describe("props", () => {
+  it("sits a new object on the floor and keeps a four-sided pyramid", () => {
+    const box = makeProp(1, "box", 0);
+    assert.equal(box.position.y, box.size.y / 2);
+    assert.equal(box.id, "p1");
+    assert.equal(box.name, "Cube 1");
+    assert.equal(objectNudgeAxis("translate", "y"), "x");
+    assert.equal(objectNudgeAxis("translate", "x"), "y");
+    assert.equal(objectNudgeAxis("scale", "y"), "x");
+    assert.equal(objectNudgeAxis("rotate", "y"), "y");
+    assert.equal(objectNudgeAxis("translate", "z"), "z");
+    const alone = scalePropSize({ x: 0.4, y: 0.2, z: 0.2 }, "x", 0.8, false);
+    assert.deepEqual(alone, { x: 0.8, y: 0.2, z: 0.2 });
+    const locked = scalePropSize({ x: 0.4, y: 0.2, z: 0.2 }, "y", 0.4, true);
+    assert.deepEqual(locked, { x: 0.8, y: 0.4, z: 0.4 });
+    const capped = scalePropSize({ x: 4, y: 2, z: 1 }, "z", 6, true);
+    assert.equal(capped.x, 6);
+    assert.equal(capped.y, 3);
+    assert.equal(capped.z, 1.5);
+    const pyramid = propGeometry("pyramid");
+    assert.equal(pyramid.type, "ConeGeometry");
+    const params = (pyramid as { parameters?: { radialSegments?: number; radius?: number } }).parameters;
+    assert.equal(params?.radialSegments, 4);
+    assert.ok(params?.radius && Math.abs(params.radius - Math.SQRT1_2) < 1e-6);
+    assert.equal(normalizeProp({ kind: "wedge" } as never, 2), null);
+    const kept = normalizeProp({ kind: "cylinder", size: { x: 99, y: 0, z: 0.4 }, name: "Post" }, 3);
+    assert.ok(kept);
+    assert.equal(kept.size.x, 6);
+    assert.equal(kept.size.y, 0.02);
+    assert.equal(kept.name, "Post");
+    assert.deepEqual(defaultScene().props, []);
+  });
+});
+
 describe("serialization", () => {
   it("round-trips scene state through JSON", () => {
     const scene = defaultScene();
@@ -236,9 +286,61 @@ describe("serialization", () => {
     assert.equal(copy.figures[0].pose["upperArm.L"]?.z, scene.figures[0].pose["upperArm.L"]?.z);
   });
 
+  it("assigns eight figures eight different mask colors", () => {
+    const colors = Array.from({ length: FIGURE_CAP }, (_, i) => makeFigure(i + 1).color);
+    assert.equal(colors.length, 8);
+    assert.equal(new Set(colors).size, FIGURE_COLORS.length);
+  });
+
+  it("curls the fingers into the palm and leaves the thumb opposed", () => {
+    const pose: Record<string, { x: number; y: number; z: number }> = {};
+    writeHand(pose, "L", "fist");
+    writeHand(pose, "R", "fist");
+    assert.deepEqual(pose["index1.L"], { x: 0, y: 0, z: -85 });
+    assert.deepEqual(pose["index2.L"], { x: 0, y: 0, z: -95 });
+    assert.deepEqual(pose["index3.L"], { x: 0, y: 0, z: -70 });
+    assert.ok((pose["thumb1.L"]?.z ?? 0) > 0);
+    assert.equal(pose["index1.R"]?.z, 85);
+    assert.ok((pose["thumb1.R"]?.z ?? 0) < 0);
+    const finger = limitsFor("index1.L");
+    const thumb = limitsFor("thumb1.L");
+    assert.ok(finger && pose["index1.L"].z >= finger.z[0] && pose["index1.L"].z <= finger.z[1]);
+    assert.ok(thumb && pose["thumb1.L"].z >= thumb.z[0] && pose["thumb1.L"].z <= thumb.z[1]);
+    const right = limitsFor("index1.R");
+    assert.ok(right && pose["index1.R"].z >= right.z[0] && pose["index1.R"].z <= right.z[1]);
+  });
+
   it("mirrors limb euler signs", () => {
     const mirrored = mirrorPose({ "upperArm.L": { x: 1, y: 2, z: -72 } }, "L2R");
     assert.deepEqual(mirrored["upperArm.R"], { x: 1, y: -2, z: 72 });
+  });
+
+  it("keeps a mirrored arm when IK would otherwise restore the old targets", () => {
+    const view = new FigureView(makeFigure(1, "adult-m"));
+    const localOf = (bone: string) => {
+      const p = new Vector3();
+      view.bones.get(bone)!.getWorldPosition(p);
+      view.mesh.worldToLocal(p);
+      return p;
+    };
+    view.data.pose["upperArm.L"] = { x: 0, y: 50, z: -80 };
+    view.data.pose["lowerArm.L"] = { x: 0, y: -90, z: 0 };
+    view.updateSkeleton(false, null);
+    view.captureTargets();
+    const restRight = localOf("hand.R").clone();
+    view.data.ik = true;
+    view.updateSkeleton(false, null);
+    view.bakePose(false);
+    view.data.pose = mirrorPose(view.data.pose, "L2R");
+    view.data.ik = false;
+    view.updateSkeleton(false, null);
+    view.captureTargets();
+    view.data.ik = true;
+    view.updateSkeleton(false, null);
+    const hand = localOf("hand.R");
+    const target = view.data.ikTargets.handR;
+    assert.ok(hand.distanceTo(restRight) > 0.15);
+    assert.ok(hand.distanceTo(new Vector3(target.x, target.y, target.z)) < 0.08);
   });
 
   it("round-trips a full joint-angle table", () => {
@@ -288,6 +390,15 @@ describe("files", () => {
     assert.equal(png[1], 80);
     assert.equal(String.fromCharCode(...png.subarray(12, 16)), "IHDR");
     assert.equal((png[16] << 24) | (png[17] << 16) | (png[18] << 8) | png[19], 8);
+  });
+
+  it("round-trips a scene through a PNG text chunk", () => {
+    const png = encodePngRGB(2, 2, new Uint8Array(2 * 2 * 3).fill(40));
+    const scene = JSON.stringify({ version: 1, state: { figures: [{ name: "図" }] } });
+    const stored = embedPngText(png, SCENE_PNG_KEY, scene);
+    assert.equal(readPngText(stored, SCENE_PNG_KEY), scene);
+    assert.equal(readPngText(png, SCENE_PNG_KEY), null);
+    assert.equal(String.fromCharCode(...stored.subarray(stored.length - 8, stored.length - 4)), "IEND");
   });
 
   it("maps linear mid-gray to a brighter sRGB byte", () => {

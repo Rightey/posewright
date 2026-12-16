@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
 import { PoserEngine } from "../engine.ts";
-import { BODY_PRESETS } from "../state.ts";
+import { BODY_PRESETS, FIGURE_CAP } from "../state.ts";
 import { POSE_PRESETS, jointGroup, jointLabel, jointNames, limitsFor } from "../pose.ts";
 import { FACE_GROUPS, FACE_PRESETS, faceGroupOf } from "../face.ts";
 import { RESOLUTIONS, snapResolution } from "../resolution.ts";
 import { heightLimits } from "../proportions.ts";
-import type { BodyParams, FaceShape, FigureData, GizmoTool, HandPreset, ToePreset } from "../types.ts";
+import type { BodyParams, FaceShape, FigureData, GizmoTool, HandPreset, PropData, PropKind, ToePreset } from "../types.ts";
 
 const HANDS: { id: HandPreset; label: string }[] = [
   { id: "open", label: "Open" },
@@ -21,14 +21,26 @@ const TOES: { id: ToePreset; label: string }[] = [
   { id: "curl", label: "Curl" },
 ];
 
+type SideTab = "figures" | "body" | "face" | "objects" | "export";
+
+const SIDE_TABS: { id: SideTab; label: string; title: string }[] = [
+  { id: "figures", label: "Figures", title: "People in the scene" },
+  { id: "body", label: "Body", title: "Body joints" },
+  { id: "face", label: "Face", title: "Shape the OpenPose face landmarks" },
+  { id: "objects", label: "Objects", title: "Cubes, spheres, cylinders, and pyramids" },
+  { id: "export", label: "Export", title: "Plates for ComfyUI" },
+];
+
 export function PoserApp() {
   const hostRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<PoserEngine | null>(null);
   const [engine, setEngine] = useState<PoserEngine | null>(null);
   const [help, setHelp] = useState(false);
-  const [tab, setTab] = useState<"stage" | "figure" | "pose" | "face" | "export">("stage");
-  const [workspace, setWorkspace] = useState<"pose" | "face">("pose");
+  const [tab, setTab] = useState<"stage" | SideTab>("stage");
+  const [panel, setPanel] = useState<SideTab>("body");
+  const panelRef = useRef<SideTab>("body");
   const previews = useRef<Record<string, HTMLCanvasElement | null>>({});
+  panelRef.current = panel;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -61,46 +73,81 @@ export function PoserApp() {
       mask: els.mask ?? undefined,
       align: els.align ?? undefined,
     });
-  }, [engine, tab]);
+  }, [engine, panel]);
 
-  const selected = state?.figures.find((f) => f.id === state.selection.figureId) ?? null;
+  const props = state?.props ?? [];
+  const selectedProp = props.find((p) => p.id === state?.selection.propId) ?? null;
+  const selected = selectedProp ? null : (state?.figures.find((f) => f.id === state.selection.figureId) ?? null);
+
+  const showPanel = (next: SideTab) => {
+    setPanel(next);
+    setTab(next);
+  };
+
+  useEffect(() => {
+    if (selectedProp) {
+      setPanel("objects");
+      setTab("objects");
+      return;
+    }
+    if (selected && panelRef.current === "objects") {
+      setPanel("body");
+      setTab("body");
+    }
+  }, [selectedProp?.id, selected?.id]);
 
   useEffect(() => {
     if (!engine) return;
-    engine.setFaceEdit(workspace === "face", true);
-  }, [engine, workspace, selected?.id]);
-
-  const openWorkspace = (next: "pose" | "face") => {
-    setWorkspace(next);
-    setTab(next);
-  };
+    engine.setFaceEdit(panel === "face", true);
+  }, [engine, panel, selected?.id]);
 
   return (
     <div className="flex h-dvh flex-col bg-bg text-fg">
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <aside className={`${panelClass(tab === "figure")} lg:flex lg:w-80 lg:flex-col lg:border-r`}>
-          {engine && state && (
-            <FigurePanel engine={engine} figures={state.figures} selected={selected} atCap={state.figures.length >= 4} />
-          )}
-        </aside>
         <div className={`${tab === "stage" || tab === "face" ? "flex" : "hidden"} relative min-h-[40vh] flex-1 flex-col lg:flex`}>
           <div ref={hostRef} className="relative min-h-0 w-full flex-1" />
         </div>
-        <aside className={`${tab === "pose" || tab === "face" || tab === "export" ? "flex" : "hidden"} min-h-0 flex-col lg:flex lg:w-96 lg:border-l`}>
+        <aside className={`${tab === "stage" ? "hidden" : "flex"} min-h-0 flex-col bg-surface lg:flex lg:w-96 lg:flex-none lg:border-l ${tab === "face" ? "max-h-[52%] lg:max-h-none" : "flex-1 lg:flex-none"}`}>
           {engine && state && (
-            <div className={`${tab === "pose" || tab === "face" ? "flex" : "hidden"} min-h-0 flex-1 flex-col lg:flex ${tab === "face" ? "max-h-[52%] lg:max-h-none" : ""}`}>
-              <div className="flex gap-1 border-b border-line p-2">
-                <button type="button" title="Body joints" className={chip(workspace === "pose")} onClick={() => openWorkspace("pose")}>
-                  Body
-                </button>
-                <button type="button" title="Shape the OpenPose face landmarks" className={chip(workspace === "face")} onClick={() => openWorkspace("face")}>
-                  Face
-                </button>
+            <>
+              <div className="border-b border-line px-3 pt-3 pb-2">
+                <h1 className="text-sm font-semibold tracking-wide">Posewright</h1>
               </div>
-              {workspace === "face" && selected ? (
-                <FacePanel engine={engine} figure={selected} facePoint={state.selection.facePoint ?? null} />
-              ) : (
-                engine && selected && (
+              <div className="hidden gap-1 border-b border-line p-2 lg:flex">
+                {SIDE_TABS.map((item) => (
+                  <button key={item.id} type="button" title={item.title} className={sideTab(panel === item.id)} onClick={() => showPanel(item.id)}>
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+              {panel === "figures" && (
+                <FigurePanel
+                  engine={engine}
+                  library="figures"
+                  figures={state.figures}
+                  props={props}
+                  figureId={state.selection.figureId}
+                  selectedProp={selectedProp}
+                  atCap={state.figures.length >= FIGURE_CAP}
+                  tool={state.tool}
+                />
+              )}
+              {panel === "objects" && (
+                <FigurePanel
+                  engine={engine}
+                  library="objects"
+                  figures={state.figures}
+                  props={props}
+                  figureId={state.selection.figureId}
+                  selectedProp={selectedProp}
+                  atCap={state.figures.length >= FIGURE_CAP}
+                  tool={state.tool}
+                />
+              )}
+              {panel === "body" &&
+                (selectedProp ? (
+                  <p className="p-3 text-sm text-muted">Props have no joints. Move, rotate, and scale them on the Objects tab. While moving or scaling, left and right nudge X and up and down nudge Y. Shift is a larger step.</p>
+                ) : selected ? (
                   <PosePanel
                     engine={engine}
                     figure={selected}
@@ -110,20 +157,27 @@ export function PoserApp() {
                     showBody={state.showBody}
                     tool={state.tool}
                   />
-                )
+                ) : (
+                  <p className="p-3 text-sm text-muted">Add a figure to start posing.</p>
+                ))}
+              {panel === "face" &&
+                (selectedProp ? (
+                  <p className="p-3 text-sm text-muted">Props have no face landmarks. Select a figure to edit its OpenPose face.</p>
+                ) : selected ? (
+                  <FacePanel engine={engine} figure={selected} facePoint={state.selection.facePoint ?? null} />
+                ) : (
+                  <p className="p-3 text-sm text-muted">Add a figure to edit a face.</p>
+                ))}
+              {panel === "export" && (
+                <ExportPanel
+                  engine={engine}
+                  warning={state.warning}
+                  settings={state.export}
+                  previews={previews}
+                  count={state.figures.length}
+                />
               )}
-            </div>
-          )}
-          {engine && state && (
-            <div className={`${tab === "export" ? "flex" : "hidden"} min-h-0 flex-1 flex-col lg:max-h-[46%] lg:flex`}>
-              <ExportPanel
-                engine={engine}
-                warning={state.warning}
-                settings={state.export}
-                previews={previews}
-                count={state.figures.length}
-              />
-            </div>
+            </>
           )}
         </aside>
       </div>
@@ -131,20 +185,21 @@ export function PoserApp() {
         {(
           [
             ["stage", "Stage"],
-            ["figure", "Figure"],
-            ["pose", "Pose"],
+            ["figures", "Figures"],
+            ["body", "Body"],
             ["face", "Face"],
+            ["objects", "Objects"],
             ["export", "Export"],
           ] as const
         ).map(([id, label]) => (
           <button
             key={id}
             type="button"
-            title={`Show the ${label.toLowerCase()} panel`}
-            className={`min-h-11 flex-1 text-xs ${tab === id ? "bg-surface-2 text-accent" : "text-muted"}`}
+            title={id === "stage" ? "Show the stage" : `Show the ${label} tab`}
+            className={`min-h-11 min-w-0 flex-1 px-0.5 text-[11px] ${tab === id ? "bg-surface-2 text-accent" : "text-muted"}`}
             onClick={() => {
               setTab(id);
-              if (id === "face" || id === "pose") setWorkspace(id);
+              if (id !== "stage") setPanel(id);
             }}
           >
             {label}
@@ -199,7 +254,7 @@ export function PoserApp() {
             ?
           </button>
           <span className="ml-auto hidden text-xs text-muted sm:inline">
-            {state.figures.length}/4 · {state.jointLimits ? "Limits on" : "Limits off"}
+            {state.figures.length}/{FIGURE_CAP} · {props.length}/16 · {state.jointLimits ? "Limits on" : "Limits off"}
           </span>
         </footer>
       )}
@@ -208,8 +263,8 @@ export function PoserApp() {
   );
 }
 
-function panelClass(show: boolean) {
-  return `${show ? "flex" : "hidden"} min-h-0 flex-col border-line bg-surface lg:max-h-none`;
+function sideTab(active: boolean) {
+  return `min-h-11 min-w-0 flex-1 whitespace-nowrap rounded-sm border px-1 text-xs ${active ? "border-accent bg-accent text-accent-fg" : "border-line bg-surface-2 text-fg"}`;
 }
 
 function chip(active: boolean) {
@@ -220,78 +275,203 @@ function btn(active = false) {
   return `min-h-11 shrink-0 rounded-sm border px-2 text-xs ${active ? "border-accent text-accent" : "border-line bg-surface-2 text-fg hover:border-accent"} disabled:opacity-40`;
 }
 
+const PROP_KINDS: { id: PropKind; label: string }[] = [
+  { id: "box", label: "Cube" },
+  { id: "sphere", label: "Sphere" },
+  { id: "cylinder", label: "Cylinder" },
+  { id: "pyramid", label: "Pyramid" },
+];
+
 function FigurePanel({
   engine,
+  library,
   figures,
-  selected,
+  props,
+  figureId,
+  selectedProp,
   atCap,
+  tool,
 }: {
   engine: PoserEngine;
+  library: "figures" | "objects";
   figures: FigureData[];
-  selected: FigureData | null;
+  props: PropData[];
+  figureId: string | null;
+  selectedProp: PropData | null;
   atCap: boolean;
+  tool: GizmoTool;
 }) {
+  const propCap = props.length >= 16;
+  const figure = figures.find((f) => f.id === figureId) ?? null;
   return (
     <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
-      <div className="flex items-center justify-between">
-        <h1 className="text-sm font-semibold tracking-wide">Posewright</h1>
-        <button type="button" title={atCap ? "Four figures is the maximum" : "Add a figure"} className={btn()} disabled={atCap} onClick={() => engine.addFigure()}>
-          Add figure
-        </button>
-      </div>
-      <ul className="flex flex-col gap-1">
-        {figures.map((fig) => (
-          <li key={fig.id} className={`flex items-center gap-2 rounded-sm border px-2 py-1 ${fig.id === selected?.id ? "border-accent" : "border-line"}`}>
-            <button type="button" title={`Select ${fig.name}`} className="flex min-h-11 flex-1 items-center gap-2 text-left text-sm" onClick={() => engine.selectFigure(fig.id)}>
-              <span className="inline-block size-3 rounded-full" style={{ background: fig.color }} />
-              <span className="truncate">{fig.name}</span>
-            </button>
-            <button type="button" title={fig.visible ? "Hide figure" : "Show figure"} className={btn()} onClick={() => engine.setVisible(fig.id, !fig.visible)}>
-              {fig.visible ? "Hide" : "Show"}
-            </button>
-          </li>
-        ))}
-      </ul>
-      {selected && (
+      {library === "figures" ? (
         <>
-          <div className="flex gap-2">
-            <button type="button" title="Duplicate this figure" className={btn()} disabled={atCap} onClick={() => engine.duplicateSelected()}>
-              Duplicate
-            </button>
-            <button type="button" title="Delete the selected figure (Del)" className={btn()} onClick={() => engine.deleteSelected()}>
-              Delete
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-muted">{figures.length}/{FIGURE_CAP}</span>
+            <button type="button" title={atCap ? "Eight figures is the maximum" : "Add a figure"} className={btn()} disabled={atCap} onClick={() => engine.addFigure()}>
+              Add figure
             </button>
           </div>
-          <label className="text-xs text-muted" title="Figure name">
-            Name
-            <input
-              className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-1 text-sm text-fg"
-              value={selected.name}
-              onChange={(e) => engine.rename(selected.id, e.target.value)}
-            />
-          </label>
-          <label className="text-xs text-muted" title="Named body presets">
-            Preset
-            <select
-              className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-1 text-sm text-fg"
-              defaultValue=""
-              onChange={(e) => {
-                if (e.target.value) engine.applyBodyPreset(selected.id, e.target.value);
-                e.target.value = "";
-              }}
-            >
-              <option value="">Apply a preset…</option>
-              {BODY_PRESETS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
+          <ul className="flex flex-col gap-1">
+            {figures.map((fig) => (
+              <li key={fig.id} className={`flex items-center gap-2 rounded-sm border px-2 py-1 ${fig.id === figure?.id ? "border-accent" : "border-line"}`}>
+                <button type="button" title={`Select ${fig.name}`} className="flex min-h-11 flex-1 items-center gap-2 text-left text-sm" onClick={() => engine.selectFigure(fig.id)}>
+                  <span className="inline-block size-3 rounded-full" style={{ background: fig.color }} />
+                  <span className="truncate">{fig.name}</span>
+                </button>
+                <button type="button" title={fig.visible ? "Hide figure" : "Show figure"} className={btn()} onClick={() => engine.setVisible(fig.id, !fig.visible)}>
+                  {fig.visible ? "Hide" : "Show"}
+                </button>
+              </li>
+            ))}
+          </ul>
+          {figure ? (
+            <>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  title="Duplicate this figure"
+                  className={btn()}
+                  disabled={atCap}
+                  onClick={() => {
+                    if (selectedProp) engine.selectFigure(figure.id);
+                    engine.duplicateSelected();
+                  }}
+                >
+                  Duplicate
+                </button>
+                <button
+                  type="button"
+                  title="Delete the selected figure (Del)"
+                  className={btn()}
+                  onClick={() => {
+                    if (selectedProp) engine.selectFigure(figure.id);
+                    engine.deleteSelected();
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+              <label className="text-xs text-muted" title="Figure name">
+                Name
+                <input
+                  className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-1 text-sm text-fg"
+                  value={figure.name}
+                  onChange={(e) => engine.rename(figure.id, e.target.value)}
+                />
+              </label>
+              <label className="text-xs text-muted" title="Named body presets">
+                Preset
+                <select
+                  className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-1 text-sm text-fg"
+                  defaultValue=""
+                  onChange={(e) => {
+                    if (e.target.value) engine.applyBodyPreset(figure.id, e.target.value);
+                    e.target.value = "";
+                  }}
+                >
+                  <option value="">Apply a preset…</option>
+                  {BODY_PRESETS.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Params engine={engine} figure={figure} />
+            </>
+          ) : (
+            <p className="text-sm text-muted">Add a figure to start posing.</p>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="flex items-center justify-between">
+            <span className="text-xs text-muted">{props.length}/16</span>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {PROP_KINDS.map((kind) => (
+              <button
+                key={kind.id}
+                type="button"
+                title={propCap ? "Sixteen objects is the maximum" : `Add a ${kind.label.toLowerCase()} on the floor`}
+                className={btn()}
+                disabled={propCap}
+                onClick={() => engine.addProp(kind.id)}
+              >
+                {kind.label}
+              </button>
+            ))}
+          </div>
+          {props.length > 0 ? (
+            <ul className="flex flex-col gap-1">
+              {props.map((prop) => (
+                <li key={prop.id} className={`flex items-center gap-2 rounded-sm border px-2 py-1 ${prop.id === selectedProp?.id ? "border-accent" : "border-line"}`}>
+                  <button type="button" title={`Select ${prop.name}`} className="flex min-h-11 flex-1 items-center gap-2 text-left text-sm" onClick={() => engine.selectProp(prop.id)}>
+                    <span className="inline-block size-3 rounded-sm" style={{ background: prop.color }} />
+                    <span className="truncate">{prop.name}</span>
+                  </button>
+                  <button type="button" title={prop.visible ? "Hide object" : "Show object"} className={btn()} onClick={() => engine.setVisible(prop.id, !prop.visible)}>
+                    {prop.visible ? "Hide" : "Show"}
+                  </button>
+                </li>
               ))}
-            </select>
-          </label>
-          <Params engine={engine} figure={selected} />
+            </ul>
+          ) : (
+            <p className="text-sm text-muted">None yet. A new object sits on the floor.</p>
+          )}
+          <p className="text-xs text-muted">Shown in depth, normal, mask, wire, and shaded plates. OpenPose stays people only.</p>
+          {selectedProp && (
+            <>
+              <div className="flex gap-2">
+                <button type="button" title="Duplicate this object" className={btn()} disabled={propCap} onClick={() => engine.duplicateSelected()}>
+                  Duplicate
+                </button>
+                <button type="button" title="Delete the selected object (Del)" className={btn()} onClick={() => engine.deleteSelected()}>
+                  Delete
+                </button>
+              </div>
+              <label className="text-xs text-muted" title="Object name">
+                Name
+                <input
+                  className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-1 text-sm text-fg"
+                  value={selectedProp.name}
+                  onChange={(e) => engine.rename(selectedProp.id, e.target.value)}
+                />
+              </label>
+              <label className="text-xs text-muted" title="Object color">
+                Color
+                <input
+                  type="color"
+                  className="mt-1 block h-11 w-full cursor-pointer rounded-sm border border-line bg-bg"
+                  value={selectedProp.color}
+                  onPointerDown={() => engine.pushHistory()}
+                  onChange={(e) => engine.setPropColor(selectedProp.id, e.target.value)}
+                />
+              </label>
+              <label className="mt-2 flex min-h-11 items-center gap-2 text-sm" title="Changing one size scales the other two by the same amount">
+                <input type="checkbox" checked={selectedProp.uniform === true} onChange={(e) => engine.setPropUniform(selectedProp.id, e.target.checked)} />
+                Lock proportions
+              </label>
+              <SizeField key={`${selectedProp.id}-x`} label="Width" title="Size on X, in meters" value={selectedProp.size.x} onChange={(v) => engine.setPropSize(selectedProp.id, "x", v)} onDirty={() => engine.pushHistory()} />
+              <SizeField key={`${selectedProp.id}-y`} label="Height" title="Size on Y, in meters" value={selectedProp.size.y} onChange={(v) => engine.setPropSize(selectedProp.id, "y", v)} onDirty={() => engine.pushHistory()} />
+              <SizeField key={`${selectedProp.id}-z`} label="Depth" title="Size on Z, in meters" value={selectedProp.size.z} onChange={(v) => engine.setPropSize(selectedProp.id, "z", v)} onDirty={() => engine.pushHistory()} />
+              <div className="flex flex-wrap gap-2">
+                <button type="button" title="Move the object (G)" className={btn(tool === "translate")} onClick={() => engine.setTool("translate")}>
+                  Move
+                </button>
+                <button type="button" title="Rotate the object (R)" className={btn(tool === "rotate")} onClick={() => engine.setTool("rotate")}>
+                  Rotate
+                </button>
+                <button type="button" title="Scale the object on X, Y, and Z" className={btn(tool === "scale")} onClick={() => engine.setTool("scale")}>
+                  Scale
+                </button>
+              </div>
+            </>
+          )}
         </>
       )}
-      {!selected && <p className="text-sm text-muted">Add a figure to start posing.</p>}
     </div>
   );
 }
@@ -319,6 +499,69 @@ function Params({ engine, figure }: { engine: PoserEngine; figure: FigureData })
         </button>
       </div>
     </div>
+  );
+}
+
+function metersText(n: number): string {
+  return (Math.round(n * 1000) / 1000).toString();
+}
+
+function SizeField({
+  label,
+  title,
+  value,
+  onChange,
+  onDirty,
+}: {
+  label: string;
+  title: string;
+  value: number;
+  onChange: (v: number) => void;
+  onDirty: () => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <label className="mt-2 block text-xs text-muted" title={title}>
+      <span className="flex items-center justify-between gap-2">
+        <span>{label}</span>
+        <span className="flex items-center gap-1">
+          <input
+            type="number"
+            min={0.02}
+            max={6}
+            step={0.01}
+            inputMode="decimal"
+            className="w-20 rounded-sm border border-line bg-bg px-2 py-1 text-right font-mono text-sm text-fg"
+            value={draft ?? metersText(value)}
+            onFocus={(e) => {
+              onDirty();
+              setDraft(e.currentTarget.value);
+              e.currentTarget.select();
+            }}
+            onBlur={() => setDraft(null)}
+            onChange={(e) => {
+              const text = e.target.value;
+              setDraft(text);
+              if (text === "" || text === "." || text === "-" || text === "-.") return;
+              const n = Number(text);
+              if (!Number.isFinite(n)) return;
+              onChange(n);
+            }}
+          />
+          <span>m</span>
+        </span>
+      </span>
+      <input
+        className="mt-1 w-full"
+        type="range"
+        min={0.02}
+        max={6}
+        step={0.01}
+        value={value}
+        onPointerDown={onDirty}
+        onChange={(e) => onChange(Number(e.target.value))}
+      />
+    </label>
   );
 }
 
@@ -400,7 +643,7 @@ function PosePanel({
   }, [bone, figure.id]);
 
   return (
-    <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-3 overflow-auto border-b border-line p-3">
+    <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
       <h2 className="text-sm font-semibold">Pose</h2>
       <label className="text-xs text-muted" title="Which figure the joint list and angle fields edit">
         Figure
@@ -563,22 +806,6 @@ function PosePanel({
         </div>
       )}
       <div className="flex flex-wrap gap-2">
-        <button type="button" title="Download every joint as XYZ degrees" className={btn()} onClick={() => engine.savePose()}>
-          Save angles
-        </button>
-        <label title="Load joint degrees onto the selected figure" className={btn()}>
-          Load angles
-          <input
-            type="file"
-            accept="application/json"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void engine.loadPose(file);
-              e.target.value = "";
-            }}
-          />
-        </label>
         <button type="button" title="Download this figure's body and joint degrees" className={btn()} onClick={() => engine.saveFigure()}>
           Save figure
         </button>
@@ -595,23 +822,55 @@ function PosePanel({
             }}
           />
         </label>
-        <button type="button" title="Download the whole scene as JSON" className={btn()} onClick={() => engine.saveScene()}>
-          Save scene
-        </button>
-        <label title="Load a scene JSON" className={btn()}>
-          Load scene
+      </div>
+    </div>
+  );
+}
+
+function CustomResolution({ engine, width, height }: { engine: PoserEngine; width: number; height: number }) {
+  const [w, setW] = useState(String(width));
+  const [h, setH] = useState(String(height));
+  const apply = () => {
+    const nw = Number(w);
+    const nh = Number(h);
+    if (!Number.isFinite(nw) || !Number.isFinite(nh) || nw <= 0 || nh <= 0) return;
+    const next = snapResolution(nw, nh);
+    engine.setExport({ preset: "custom", width: next.width, height: next.height });
+    setW(String(next.width));
+    setH(String(next.height));
+  };
+  const digits = (text: string) => text.replace(/[^\d]/g, "").slice(0, 4);
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex gap-2">
+        <label className="text-xs text-muted" title="Width in pixels. Nothing changes until you apply.">
+          W
           <input
-            type="file"
-            accept="application/json"
-            className="hidden"
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void engine.loadScene(file);
-              e.target.value = "";
+            inputMode="numeric"
+            className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-1 text-sm text-fg"
+            value={w}
+            onChange={(e) => setW(digits(e.target.value))}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") apply();
+            }}
+          />
+        </label>
+        <label className="text-xs text-muted" title="Height in pixels. Nothing changes until you apply.">
+          H
+          <input
+            inputMode="numeric"
+            className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-1 text-sm text-fg"
+            value={h}
+            onChange={(e) => setH(digits(e.target.value))}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") apply();
             }}
           />
         </label>
       </div>
+      <button type="button" className={btn()} title="Use this size. Values snap to a multiple of 8, from 64 to 4096." onClick={apply}>
+        Apply size
+      </button>
     </div>
   );
 }
@@ -633,6 +892,43 @@ function ExportPanel({
   return (
     <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-3">
       <h2 className="text-sm font-semibold">Export for ComfyUI</h2>
+      <div>
+        <p className="mb-1 text-xs text-muted">Angles and scene</p>
+        <div className="flex flex-wrap gap-1">
+          <button type="button" title="Download every joint as XYZ degrees" className={btn()} onClick={() => engine.savePose()}>
+            Save angles
+          </button>
+          <label title="Load joint degrees onto the selected figure" className={btn()}>
+            Load angles
+            <input
+              type="file"
+              accept="application/json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void engine.loadPose(file);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          <button type="button" title="Download a shaded PNG with the scene stored inside it" className={btn()} onClick={() => void engine.saveScene()}>
+            Save scene
+          </button>
+          <label title="Load a scene PNG, or an older scene JSON" className={btn()}>
+            Load scene
+            <input
+              type="file"
+              accept="image/png,application/json,.png,.json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void engine.loadScene(file);
+                e.target.value = "";
+              }}
+            />
+          </label>
+        </div>
+      </div>
       <label className="text-xs text-muted" title="Output size. Custom sizes snap to a multiple of 8.">
         Resolution
         <select
@@ -653,26 +949,7 @@ function ExportPanel({
         </select>
       </label>
       {settings.preset === "custom" && (
-        <div className="flex gap-2">
-          <label className="text-xs text-muted" title="Width in pixels">
-            W
-            <input
-              type="number"
-              className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-1 text-sm text-fg"
-              value={settings.width}
-              onChange={(e) => engine.setExport({ preset: "custom", width: Number(e.target.value) })}
-            />
-          </label>
-          <label className="text-xs text-muted" title="Height in pixels">
-            H
-            <input
-              type="number"
-              className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-1 text-sm text-fg"
-              value={settings.height}
-              onChange={(e) => engine.setExport({ preset: "custom", height: Number(e.target.value) })}
-            />
-          </label>
-        </div>
+        <CustomResolution engine={engine} width={settings.width} height={settings.height} />
       )}
       {snapped.warn64 && (
         <p className="text-xs text-warn">Size is not a multiple of 64. Many SD checkpoints prefer that.</p>
@@ -960,14 +1237,14 @@ function Help({ onClose }: { onClose: () => void }) {
     ["Q / E", "Fly down / up (orbit: E exports)"],
     ["Shift", "Fly faster"],
     ["G / R", "Move gizmo / rotate gizmo"],
-    ["Arrows", "Nudge the selected joint, the whole figure, or a face point"],
+    ["Arrows", "Nudge a joint or the whole figure. On an object, left and right move X, up and down move Y"],
     [", / .", "Nudge Z, or a face point in and out"],
     ["Alt", "Face: move only the grabbed point"],
     ["Shift drag", "Face: push a point in or out"],
     ["F", "Frame selection"],
     ["Tab", "Next joint (Shift+Tab previous)"],
     ["[ / ]", "Previous / next figure"],
-    ["Del", "Delete figure"],
+    ["Del", "Delete the selected figure or object"],
     ["Ctrl+Z", "Undo"],
     ["Ctrl+Shift+Z", "Redo"],
     ["?", "This sheet"],

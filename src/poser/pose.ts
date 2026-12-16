@@ -15,10 +15,13 @@
  * - Both knees flex with positive X (heel toward the backside, -Z).
  * - Lower torso, mid torso, chest, neck, and head: positive X pitches forward.
  *   Share a deep bend across the three torso bones so the body curls instead of creasing.
- * - Finger curl is +Z on the left hand and -Z on the right (palms down in the T-pose).
+ * - Finger curl is -Z on the left hand and +Z on the right, into the palm (palms face down in the T-pose).
+ * - Thumb curl is the opposite: +Z on the left and -Z on the right. The thumb points forward, so the same Z rotation closes it.
  * - Both feet point forward. Positive X points the sole down.
  * - Toe curl is positive X on both feet. The big toe has two bones; the others have three.
  */
+
+// freeze test
 
 import type { BodyParams, EulerDeg, HandPreset, ToePreset } from "./types.ts";
 import { TOE_DIGITS } from "./proportions.ts";
@@ -44,7 +47,8 @@ const LIM: Record<string, Limit> = {
   "foot.L": { x: [-40, 50], y: [-25, 25], z: [-30, 30] },
 };
 
-const FINGER_LIM_L: Limit = { x: [-15, 20], y: [-20, 20], z: [-15, 110] };
+const FINGER_LIM_L: Limit = { x: [-15, 20], y: [-20, 20], z: [-110, 15] };
+const THUMB_LIM_L: Limit = { x: [-15, 20], y: [-20, 20], z: [-15, 110] };
 const TOE_LIM: Limit = { x: [-40, 90], y: [-18, 18], z: [-20, 20] };
 const HALLUX_LIM: Limit = { x: [-35, 75], y: [-32, 18], z: [-18, 18] };
 
@@ -70,8 +74,8 @@ export function limitsFor(name: string): Limit | null {
     const left = limitsFor(name.slice(0, -2) + ".L");
     return left ? mirrorLimit(left) : null;
   }
+  if (/^thumb\d\.L$/.test(name)) return THUMB_LIM_L;
   if (/\d\.L$/.test(name)) return FINGER_LIM_L;
-  if (/\d\.R$/.test(name)) return mirrorLimit(FINGER_LIM_L);
   return null;
 }
 
@@ -267,10 +271,12 @@ const HAND_CURL: Record<HandPreset, Record<string, [number, number, number]>> = 
 const FINGERS = ["thumb", "index", "middle", "ring", "pinky"] as const;
 
 export function writeHand(pose: Pose, side: "L" | "R", preset: HandPreset): Pose {
-  const sign = side === "L" ? 1 : -1;
+  const thumbSign = side === "L" ? 1 : -1;
+  const fingerSign = -thumbSign;
   const table = HAND_CURL[preset];
   for (const f of FINGERS) {
     const curls = table[f];
+    const sign = f === "thumb" ? thumbSign : fingerSign;
     for (let i = 0; i < 3; i++) {
       pose[`${f}${i + 1}.${side}`] = { x: 0, y: 0, z: sign * curls[i] };
     }

@@ -168,7 +168,7 @@ export function layoutFigure(raw: BodyParams, detailedFeet = true): Segment[] {
   const slim = 0.78 + mass * 0.85;
   const msc = 0.82 + muscle * 0.6;
 
-  const thighR = H * 0.055 * slim * (0.88 + muscle * 0.28);
+  const rawThigh = H * 0.055 * slim * (0.88 + muscle * 0.28);
   const kneeR = H * 0.038 * (0.9 + mass * 0.25) * (0.9 + muscle * 0.2);
   const ankleR = H * 0.026 * (0.9 + mass * 0.15);
   const armR = H * 0.03 * msc * (0.88 + mass * 0.22);
@@ -304,8 +304,15 @@ export function layoutFigure(raw: BodyParams, detailedFeet = true): Segment[] {
     const hj: Vec3 = { x: sign * hipSpread, y: yHip, z: 0 };
     const kj: Vec3 = { x: sign * hipSpread, y: yKnee, z: 0 };
     const aj: Vec3 = { x: sign * hipSpread, y: yAnkle, z: 0 };
-    add(segments, `upperLeg.${side}`, "hips", hj, kj, thighR, kneeR * 1.15, thighR * 0.95, kneeR, "tube", 8, 5);
-    add(segments, `lowerLeg.${side}`, `upperLeg.${side}`, kj, aj, kneeR, ankleR * 1.2, kneeR * 0.95, ankleR, "tube", 8, 4);
+    // The hip is the limit. A muscular tube used to grow past the pelvis and
+    // read as a shelf. The top meets the pelvis; the knee stays no wider.
+    const thighCap = Math.max(kneeR * 0.9, pelvisRx + 0.012 - hipSpread);
+    const thighR = Math.min(rawThigh, thighCap);
+    const thighHipR = Math.min(thighR, Math.max(0.02, pelvisRx - hipSpread + 0.008));
+    const thighKneeRx = Math.min(kneeR * 1.15, thighHipR);
+    const thighKneeRz = Math.min(kneeR, thighHipR * 0.95);
+    add(segments, `upperLeg.${side}`, "hips", hj, kj, thighHipR, thighKneeRx, thighHipR * 0.95, thighKneeRz, "tube", 8, 5);
+    add(segments, `lowerLeg.${side}`, `upperLeg.${side}`, kj, aj, thighKneeRx, ankleR * 1.2, thighKneeRz, ankleR, "tube", 8, 4);
     if (!detailedFeet) {
       const toe: Vec3 = { x: aj.x, y: yAnkle * 0.45, z: H * 0.11 };
       add(

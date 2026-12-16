@@ -1,5 +1,6 @@
 import {
   ACESFilmicToneMapping,
+  Box3,
   CircleGeometry,
   Color,
   DirectionalLight,
@@ -23,10 +24,11 @@ import {
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
 import { createDepthMaterial, FigureView } from "./figure.ts";
+import { PropView } from "./prop.ts";
 import { FACE_PRESETS, applyFaceOffset, clampFace, clampFaceOffsets } from "./face.ts";
 import { bodyCoverage, drawOpenPose, openPoseJson, type PersonPose } from "./openpose.ts";
 import { mirrorPose, POSE_PRESETS, writeHand, writeToes, composedEuler, clampEuler, jointNames, jointsToPose, poseToJoints, type Pose } from "./pose.ts";
-import { canvasToRgb, linearRgbToSrgb, pngBlob, rgbaToRgb } from "./png.ts";
+import { canvasToRgb, embedPngText, linearRgbToSrgb, pngBlob, readPngText, rgbaToRgb, SCENE_PNG_KEY } from "./png.ts";
 import { animaOutline } from "./outline.ts";
 import { exportCameraFit, snapResolution } from "./resolution.ts";
 import { clampParams, headLength } from "./proportions.ts";
@@ -35,10 +37,17 @@ import {
   clone,
   defaultScene,
   downloadBlob,
+  FIGURE_CAP,
+  FIGURE_COLORS,
   makeFigure,
+  makeProp,
+  normalizeProp,
+  objectNudgeAxis,
+  clampPropAxis,
+  scalePropSize,
   stamp,
 } from "./state.ts";
-import type { BodyParams, CameraMode, FaceShape, FigureData, GizmoTool, HandPreset, SceneState, ToePreset, Vec3 } from "./types.ts";
+import type { BodyParams, CameraMode, FaceShape, FigureData, GizmoTool, HandPreset, PropData, PropKind, SceneState, ToePreset, Vec3 } from "./types.ts";
 import { zipBlob, type ZipItem } from "./zip.ts";
 
 /** Offscreen targets are linear, so keep the sRGB byte values we want in the PNG. */
@@ -112,6 +121,7 @@ export class PoserEngine {
   private snapshot: Snap;
   private listeners = new Set<() => void>();
   private views: FigureView[] = [];
+  private props: PropView[] = [];
   private nextId: number;
   private scene = new Scene();
   private camera: PerspectiveCamera;
@@ -158,7 +168,6 @@ export class PoserEngine {
   constructor(host: HTMLElement) {
     this.host = host;
     this.state = defaultScene();
-    this.nextId = this.state.figures.length + 1;
     this.snapshot = { v: 1, state: this.state };
 
     this.scene.background = new Color("#14181d");
@@ -244,6 +253,9 @@ export class PoserEngine {
     this.gizmo.addEventListener("objectChange", () => this.onGizmo());
 
     for (const fig of this.state.figures) this.attachView(fig, true);
+    this.state.props = (this.state.props ?? []).map((p, i) => normalizeProp(p, i + 1)).filter((p): p is NonNullable<typeof p> => !!p);
+    for (const prop of this.state.props) this.attachProp(prop);
+    this.nextId = Math.max(0, ...this.ids()) + 1;
 
     const canvas = this.renderer.domElement;
     canvas.addEventListener("pointerdown", this.onPointerDown);
@@ -312,6 +324,7 @@ export class PoserEngine {
   private historyBlob() {
     return {
       figures: this.state.figures,
+      props: this.state.props ?? [],
       selection: this.state.selection,
       jointLimits: this.state.jointLimits,
     };
@@ -320,6 +333,7 @@ export class PoserEngine {
   private restore(json: string) {
     const data = JSON.parse(json) as ReturnType<PoserEngine["historyBlob"]>;
     this.state.figures = data.figures;
+    this.state.props = data.props ?? [];
     this.state.selection = data.selection;
     this.state.jointLimits = data.jointLimits;
     for (const fig of this.state.figures) this.normalizeFigure(fig);
@@ -337,7 +351,18 @@ export class PoserEngine {
     }
     for (const stale of live.values()) stale.dispose();
     this.views = next;
-    this.nextId = Math.max(this.nextId, ...this.state.figures.map((f) => Number(f.id.slice(1)) || 0)) + 1;
+    const liveProps = new Map(this.props.map((v) => [v.data.id, v]));
+    const nextProps: PropView[] = [];
+    for (const prop of this.state.props) {
+      let view = liveProps.get(prop.id);
+      if (!view) view = this.attachProp(prop);
+      else view.data = prop;
+      liveProps.delete(prop.id);
+      nextProps.push(view);
+    }
+    for (const stale of liveProps.values()) stale.dispose();
+    this.props = nextProps;
+    this.nextId = Math.max(this.nextId, ...this.ids()) + 1;
     this.touch();
   }
 
@@ -350,22 +375,121 @@ export class PoserEngine {
     return view;
   }
 
+  private ids(): number[] {
+    return [...this.state.figures.map((f) => Number(f.id.slice(1)) || 0), ...(this.state.props ?? []).map((p) => Number(p.id.slice(1)) || 0)];
+  }
+
+  private attachProp(data: PropData): PropView {
+    const view = new PropView(data);
+    this.scene.add(view.group);
+    this.props.push(view);
+    return view;
+  }
+
+  private selectedProp(): PropView | undefined {
+    const id = this.state.selection.propId;
+    return id ? this.props.find((p) => p.data.id === id) : undefined;
+  }
+
+  private paintProps(kind: "beauty" | "normal" | "mask" | "depth" | "anima" | "wire" | "hide", wireColor?: Color) {
+    for (const prop of this.props) {
+      prop.mesh.visible = kind === "hide" ? false : prop.data.visible;
+      if (kind === "beauty") prop.mesh.material = prop.beauty;
+      else if (kind === "normal") prop.mesh.material = prop.normal;
+      else if (kind === "mask") prop.mesh.material = prop.mask;
+      else if (kind === "depth") prop.mesh.material = this.depthMat;
+      else if (kind === "anima") prop.mesh.material = prop.anima;
+      else if (kind === "wire") {
+        if (wireColor) prop.wire.color.copy(wireColor);
+        prop.mesh.material = prop.wire;
+      }
+    }
+  }
+
   private selected(): FigureView | undefined {
     return this.views.find((v) => v.data.id === this.state.selection.figureId);
   }
 
+  addProp(kind: PropKind) {
+    const props = this.state.props ?? (this.state.props = []);
+    if (props.length >= 16) return;
+    this.pushHistory();
+    const prop = makeProp(this.nextId++, kind, props.length);
+    props.push(prop);
+    this.state.selection = { figureId: this.state.selection.figureId, bone: null, facePoint: null, propId: prop.id };
+    this.attachProp(prop);
+    this.touch();
+  }
+
+  selectProp(id: string) {
+    this.state.selection = { figureId: this.state.selection.figureId, bone: null, facePoint: null, propId: id };
+    this.touch();
+  }
+
+  private deleteProp(id: string) {
+    this.pushHistory();
+    this.state.props = (this.state.props ?? []).filter((p) => p.id !== id);
+    const view = this.props.find((p) => p.data.id === id);
+    view?.dispose();
+    this.props = this.props.filter((p) => p.data.id !== id);
+    const next = this.state.props[0]?.id ?? null;
+    this.state.selection = { ...this.state.selection, bone: null, facePoint: null, propId: next };
+    this.touch();
+  }
+
+  private duplicateProp(src: PropView) {
+    const props = this.state.props ?? (this.state.props = []);
+    if (props.length >= 16) return;
+    this.pushHistory();
+    const prop = clone(src.data);
+    prop.id = `p${this.nextId++}`;
+    prop.name = `${src.data.name} copy`;
+    prop.position = { ...src.data.position, x: src.data.position.x + 0.4 };
+    prop.color = ["#9a8f84", "#6e7c86", "#8d7358", "#5c6b62"][props.length % 4];
+    props.push(prop);
+    this.state.selection = { figureId: this.state.selection.figureId, bone: null, facePoint: null, propId: prop.id };
+    this.attachProp(prop);
+    this.touch();
+  }
+
+  setPropSize(id: string, axis: "x" | "y" | "z", value: number) {
+    const prop = (this.state.props ?? []).find((p) => p.id === id);
+    if (!prop || !Number.isFinite(value)) return;
+    prop.size = scalePropSize(prop.size, axis, value, prop.uniform === true);
+    this.emit();
+  }
+
+  setPropUniform(id: string, uniform: boolean) {
+    const prop = (this.state.props ?? []).find((p) => p.id === id);
+    if (!prop) return;
+    prop.uniform = uniform;
+    this.emit();
+  }
+
+  setPropColor(id: string, color: string) {
+    const prop = (this.state.props ?? []).find((p) => p.id === id);
+    if (!prop || !/^#[0-9a-fA-F]{6}$/.test(color)) return;
+    prop.color = color;
+    this.emit();
+  }
+
   addFigure(presetId = "adult-f") {
-    if (this.state.figures.length >= 4) return;
+    if (this.state.figures.length >= FIGURE_CAP) return;
     this.pushHistory();
     const fig = makeFigure(this.nextId++, presetId);
     fig.position.x = this.state.figures.length * 0.9;
     this.state.figures.push(fig);
-    this.state.selection = { figureId: fig.id, bone: null };
+    this.state.selection = { figureId: fig.id, bone: null, facePoint: null, propId: null };
     this.attachView(fig, true);
     this.touch();
   }
 
   deleteSelected() {
+    const propId = this.state.selection.propId;
+    if (propId) {
+      this.deleteProp(propId);
+      return;
+    }
     const id = this.state.selection.figureId;
     if (!id) return;
     this.pushHistory();
@@ -376,42 +500,52 @@ export class PoserEngine {
     this.state.selection = {
       figureId: this.state.figures[0]?.id ?? null,
       bone: null,
+      propId: null,
     };
     this.touch();
   }
 
   duplicateSelected() {
+    const prop = this.selectedProp();
+    if (prop) {
+      this.duplicateProp(prop);
+      return;
+    }
     const src = this.selected();
-    if (!src || this.state.figures.length >= 4) return;
+    if (!src || this.state.figures.length >= FIGURE_CAP) return;
     this.pushHistory();
     const fig = clone(src.data);
     fig.id = `f${this.nextId++}`;
     fig.name = `${src.data.name} copy`;
     fig.position = { ...src.data.position, x: src.data.position.x + 0.55 };
-    fig.color = ["#3ecfb2", "#e0a045", "#d4654f", "#7aa2d4"][this.state.figures.length % 4];
+    fig.color = FIGURE_COLORS[this.state.figures.length % FIGURE_COLORS.length];
     this.state.figures.push(fig);
-    this.state.selection = { figureId: fig.id, bone: null };
+    this.state.selection = { figureId: fig.id, bone: null, facePoint: null, propId: null };
     this.attachView(fig, false);
     this.touch();
   }
 
   selectFigure(id: string) {
-    this.state.selection = { figureId: id, bone: null };
+    this.state.selection = { figureId: id, bone: null, facePoint: null, propId: null };
     this.touch();
   }
 
   rename(id: string, name: string) {
+    const prop = (this.state.props ?? []).find((p) => p.id === id);
     const fig = this.state.figures.find((f) => f.id === id);
-    if (!fig) return;
-    fig.name = name.slice(0, 40);
+    const item = prop ?? fig;
+    if (!item) return;
+    item.name = name.slice(0, 40);
     this.emit();
   }
 
   setVisible(id: string, visible: boolean) {
+    const prop = (this.state.props ?? []).find((p) => p.id === id);
     const fig = this.state.figures.find((f) => f.id === id);
-    if (!fig) return;
+    const item = prop ?? fig;
+    if (!item) return;
     this.pushHistory();
-    fig.visible = visible;
+    item.visible = visible;
     this.emit();
   }
 
@@ -598,9 +732,19 @@ export class PoserEngine {
     const view = this.selected();
     if (!view) return;
     this.pushHistory();
+    // IK overwrites driven joints from the old targets every frame. Bake the
+    // pose that is actually on screen, mirror that, then recapture targets
+    // from the mirrored skeleton so the solver does not pull the limbs back.
+    if (view.data.ik) {
+      view.updateSkeleton(this.state.jointLimits, null);
+      view.bakePose(this.state.jointLimits);
+    }
     view.data.pose = mirrorPose(view.data.pose, direction);
+    const ik = view.data.ik;
+    view.data.ik = false;
     view.updateSkeleton(this.state.jointLimits, null);
     view.captureTargets();
+    view.data.ik = ik;
     this.touch();
   }
 
@@ -699,6 +843,12 @@ export class PoserEngine {
   }
 
   nudgeJoint(axis: "x" | "y" | "z", delta: number) {
+    const prop = this.selectedProp();
+    if (prop) {
+      this.nudgeProp(prop, objectNudgeAxis(this.state.tool, axis), delta);
+      this.emit();
+      return;
+    }
     const view = this.selected();
     const bone = this.state.selection.bone;
     if (!view || !Number.isFinite(delta)) return;
@@ -710,6 +860,20 @@ export class PoserEngine {
     this.releaseIkIfDriven(view, bone);
     const cur = view.data.pose[bone]?.[axis] ?? 0;
     this.setJointEuler(axis, cur + delta);
+  }
+
+  private nudgeProp(prop: PropView, axis: "x" | "y" | "z", delta: number) {
+    if (!Number.isFinite(delta)) return;
+    const sign = Math.sign(delta) || 1;
+    const coarse = Math.abs(delta) >= 5;
+    if (this.state.tool === "translate") {
+      prop.data.position[axis] += sign * (coarse ? 0.1 : 0.02);
+    } else if (this.state.tool === "scale") {
+      const step = sign * (coarse ? 0.1 : 0.02);
+      prop.data.size = scalePropSize(prop.data.size, axis, prop.data.size[axis] + step, prop.data.uniform === true);
+    } else {
+      prop.data.rotation[axis] += delta;
+    }
   }
 
   private releaseIkIfDriven(view: FigureView, bone: string) {
@@ -786,16 +950,21 @@ export class PoserEngine {
   }
 
   frameAll() {
-    this.frame(this.views.filter((v) => v.data.visible));
+    this.frame(this.views.filter((v) => v.data.visible), this.props.filter((p) => p.data.visible));
   }
 
   frameSelected() {
+    const prop = this.selectedProp();
+    if (prop) {
+      this.frame([], [prop]);
+      return;
+    }
     const v = this.selected();
-    this.frame(v ? [v] : this.views);
+    this.frame(v ? [v] : this.views, []);
   }
 
-  private frame(list: FigureView[]) {
-    if (!list.length) return;
+  private frame(list: FigureView[], props: PropView[] = []) {
+    if (!list.length && !props.length) return;
     const boxMin = new Vector3(Infinity, Infinity, Infinity);
     const boxMax = new Vector3(-Infinity, -Infinity, -Infinity);
     const p = new Vector3();
@@ -804,6 +973,15 @@ export class PoserEngine {
         bone.getWorldPosition(p);
         boxMin.min(p);
         boxMax.max(p);
+      }
+    }
+    const box = new Box3();
+    for (const prop of props) {
+      prop.sync();
+      box.setFromObject(prop.mesh);
+      if (!box.isEmpty()) {
+        boxMin.min(box.min);
+        boxMax.max(box.max);
       }
     }
     const center = boxMin.clone().add(boxMax).multiplyScalar(0.5);
@@ -880,6 +1058,7 @@ export class PoserEngine {
       view.rebuild();
       view.updateSkeleton(this.state.jointLimits, view.data.id === this.state.selection.figureId ? skip : null);
     }
+    for (const prop of this.props) prop.sync();
     this.presentLiveView();
     this.updateCrop();
     this.drawViewportOverlay();
@@ -902,7 +1081,7 @@ export class PoserEngine {
     this.grid.visible = this.state.showGrid;
     this.gizmo.getHelper().visible = true;
     for (const view of this.views) {
-      const selected = view.data.id === this.state.selection.figureId;
+      const selected = !this.state.selection.propId && view.data.id === this.state.selection.figureId;
       view.mesh.material = view.beauty;
       view.setViewportBody(this.state.showBody);
       view.setMarkerStyle(
@@ -917,6 +1096,7 @@ export class PoserEngine {
         view.tintFacePoints(point, selected ? this.hoverFace : null);
       }
     }
+    this.paintProps("beauty");
   }
 
   private stepFly(dt: number) {
@@ -1015,15 +1195,24 @@ export class PoserEngine {
         figureId: hit.object.userData.figureId as string,
         bone: hit.object.userData.bone as string,
         facePoint: null,
+        propId: null,
       };
       this.touch();
       return;
     }
-    const meshes = this.views.filter((v) => v.data.visible).map((v) => v.mesh);
+    const meshes = [
+      ...this.views.filter((v) => v.data.visible).map((v) => v.mesh),
+      ...this.props.filter((p) => p.data.visible).map((p) => p.mesh),
+    ];
     const body = this.raycaster.intersectObjects(meshes, false)[0];
     if (body) {
-      const view = this.views.find((v) => v.mesh === body.object);
-      if (view) this.state.selection = { figureId: view.data.id, bone: null, facePoint: null };
+      const prop = this.props.find((p) => p.mesh === body.object);
+      if (prop) {
+        this.state.selection = { figureId: this.state.selection.figureId, bone: null, facePoint: null, propId: prop.data.id };
+      } else {
+        const view = this.views.find((v) => v.mesh === body.object);
+        if (view) this.state.selection = { figureId: view.data.id, bone: null, facePoint: null, propId: null };
+      }
       this.touch();
       return;
     }
@@ -1226,6 +1415,16 @@ export class PoserEngine {
       this.gizmo.detach();
       return;
     }
+    const prop = this.selectedProp();
+    this.gizmo.enabled = this.mode === "orbit";
+    if (prop && this.mode === "orbit") {
+      this.gizmo.attach(prop.group);
+      const tool = this.state.tool;
+      this.gizmo.setMode(tool === "rotate" ? "rotate" : tool === "scale" ? "scale" : "translate");
+      this.gizmo.space = tool === "translate" ? "world" : "local";
+      this.gizmo.showX = this.gizmo.showY = this.gizmo.showZ = true;
+      return;
+    }
     const view = this.selected();
     this.gizmo.enabled = this.mode === "orbit";
     if (!view || this.mode === "fly") {
@@ -1267,9 +1466,37 @@ export class PoserEngine {
   }
 
   private onGizmo() {
-    const view = this.selected();
-    if (!view || !this.gizmo.object) return;
     const obj = this.gizmo.object;
+    const prop = this.selectedProp();
+    if (prop && obj === prop.group) {
+      const deg = 180 / Math.PI;
+      prop.data.position = { x: obj.position.x, y: obj.position.y, z: obj.position.z };
+      prop.data.rotation = { x: obj.rotation.x * deg, y: obj.rotation.y * deg, z: obj.rotation.z * deg };
+      if (prop.data.uniform) {
+        const prev = prop.data.size;
+        let axis: "x" | "y" | "z" = "x";
+        let best = -1;
+        for (const a of ["x", "y", "z"] as const) {
+          const d = Math.abs(obj.scale[a] - prev[a]);
+          if (d > best) {
+            best = d;
+            axis = a;
+          }
+        }
+        prop.data.size = scalePropSize(prev, axis, obj.scale[axis], true);
+      } else {
+        prop.data.size = {
+          x: clampPropAxis(obj.scale.x),
+          y: clampPropAxis(obj.scale.y),
+          z: clampPropAxis(obj.scale.z),
+        };
+      }
+      obj.scale.set(prop.data.size.x, prop.data.size.y, prop.data.size.z);
+      this.emit();
+      return;
+    }
+    const view = this.selected();
+    if (!view || !obj) return;
     if (obj === view.group) {
       view.data.position = { x: obj.position.x, y: obj.position.y, z: obj.position.z };
       const deg = 180 / Math.PI;
@@ -1429,6 +1656,7 @@ export class PoserEngine {
   private async glPng(width: number, height: number, clear: string, prepare: () => void): Promise<Blob> {
     const rgb = await this.renderGL(width, height, clear, () => prepare());
     for (const v of this.views) v.mesh.material = v.beauty;
+    this.paintProps("beauty");
     return pngBlob(width, height, rgb);
   }
 
@@ -1449,6 +1677,7 @@ export class PoserEngine {
           v.mesh.material = v.normal;
           v.mesh.visible = v.data.visible;
         }
+        this.paintProps("normal");
       });
     }
     if (kind === "mask" || kind === "mask-figure") {
@@ -1460,6 +1689,8 @@ export class PoserEngine {
           v.mask.color.copy(pngColor(only ? "#ffffff" : v.data.color));
           v.mesh.material = v.mask;
         }
+        if (only) this.paintProps("hide");
+        else this.paintProps("mask");
       });
     }
     if (kind === "model" || kind === "model-outline") return this.modelBlob(width, height, kind === "model-outline");
@@ -1493,6 +1724,10 @@ export class PoserEngine {
         v.mesh.visible = v.data.visible;
         v.mesh.material = depthOnly;
       }
+      for (const prop of this.props) {
+        prop.mesh.visible = prop.data.visible;
+        prop.mesh.material = depthOnly;
+      }
       this.exporter.render(this.scene, cam);
       depthOnly.dispose();
       this.exporter.autoClear = false;
@@ -1506,6 +1741,12 @@ export class PoserEngine {
       v.wire.depthTest = !exp.wireXray;
       v.wire.depthWrite = false;
       v.mesh.material = v.wire;
+    }
+    for (const prop of this.props) {
+      const color = pngColor(exp.wireColored ? prop.data.color : exp.wireInvert ? "#000000" : "#ffffff");
+      prop.wire.color.copy(color);
+      prop.mesh.visible = prop.data.visible;
+      prop.mesh.material = prop.wire;
     }
     this.exporter.render(this.scene, cam);
     this.exporter.autoClear = true;
@@ -1521,6 +1762,7 @@ export class PoserEngine {
       v.mesh.material = v.beauty;
       v.mesh.visible = v.data.visible;
     }
+    this.paintProps("beauty");
     return pngBlob(width, height, rgbaToRgb(buf, width, height, true));
   }
 
@@ -1546,6 +1788,28 @@ export class PoserEngine {
           }
         }
       }
+      const span = new Box3();
+      for (const prop of this.props) {
+        if (!prop.data.visible) continue;
+        prop.sync();
+        span.setFromObject(prop.mesh);
+        if (span.isEmpty()) continue;
+        const xs = [span.min.x, span.max.x];
+        const ys = [span.min.y, span.max.y];
+        const zs = [span.min.z, span.max.z];
+        for (const x of xs) {
+          for (const y of ys) {
+            for (const z of zs) {
+              this.depthScratch.set(x, y, z).applyMatrix4(cam.matrixWorldInverse);
+              const vz = -this.depthScratch.z;
+              if (vz > 0) {
+                near = Math.min(near, vz);
+                far = Math.max(far, vz);
+              }
+            }
+          }
+        }
+      }
       if (!Number.isFinite(near)) {
         near = 0.2;
         far = 8;
@@ -1566,8 +1830,10 @@ export class PoserEngine {
         v.mesh.material = this.depthMat;
         v.mesh.visible = v.data.visible;
       }
+      this.paintProps("depth");
     });
     for (const v of this.views) v.mesh.material = v.beauty;
+    this.paintProps("beauty");
     return rgb;
   }
 
@@ -1578,8 +1844,10 @@ export class PoserEngine {
         v.mask.color.copy(pngColor(v.data.color));
         v.mesh.material = v.mask;
       }
+      this.paintProps("mask");
     });
     for (const v of this.views) v.mesh.material = v.beauty;
+    this.paintProps("beauty");
     return rgb;
   }
 
@@ -1602,6 +1870,7 @@ export class PoserEngine {
         v.mesh.material = v.anima;
         v.mesh.visible = v.data.visible;
       }
+      this.paintProps("anima");
       this.gizmo.getHelper().visible = false;
       this.exporter.toneMapping = ACESFilmicToneMapping;
       this.exporter.toneMappingExposure = 1.05;
@@ -1629,6 +1898,7 @@ export class PoserEngine {
         v.mesh.material = v.beauty;
         v.setViewportBody(this.state.showBody);
       }
+      this.paintProps("beauty");
     }
   }
 
@@ -1676,6 +1946,7 @@ export class PoserEngine {
       export: this.state.export,
       camera: this.cameraBlob(),
       figures: this.state.figures,
+      props: this.state.props ?? [],
     };
     items.push({ name: "settings.json", data: new TextEncoder().encode(JSON.stringify(settings, null, 2)) });
     downloadBlob(zipBlob(items), `posewright-${stamp()}.zip`);
@@ -1690,18 +1961,35 @@ export class PoserEngine {
     downloadBlob(await this.exportJson(), `openpose-${stamp()}.json`);
   }
 
-  saveScene() {
+  async saveScene() {
     const payload = { version: 1, state: this.state, camera: this.cameraBlob() };
-    downloadBlob(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }), `posewright-scene-${stamp()}.json`);
+    const png = new Uint8Array(await (await this.exportPng("model")).arrayBuffer());
+    const withScene = embedPngText(png, SCENE_PNG_KEY, JSON.stringify(payload));
+    downloadBlob(new Blob([withScene as BlobPart], { type: "image/png" }), `posewright-scene-${stamp()}.png`);
   }
 
   async loadScene(file: File) {
-    const data = JSON.parse(await file.text()) as { version: number; state: SceneState; camera?: ReturnType<PoserEngine["cameraBlob"]> };
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const isPng = buf.length > 8 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71;
+    const embedded = isPng ? readPngText(buf, SCENE_PNG_KEY) : null;
+    if (isPng && !embedded) throw new Error("That PNG has no Posewright scene.");
+    let data: { version: number; state: SceneState; camera?: ReturnType<PoserEngine["cameraBlob"]> };
+    try {
+      data = JSON.parse(embedded ?? new TextDecoder().decode(buf));
+    } catch {
+      throw new Error("That file is not a Posewright scene.");
+    }
     if (!data?.state?.figures) throw new Error("That file is not a Posewright scene.");
     this.pushHistory();
     for (const v of this.views) v.dispose();
     this.views = [];
-    this.state.figures = data.state.figures.slice(0, 4);
+    for (const p of this.props) p.dispose();
+    this.props = [];
+    this.state.figures = data.state.figures.slice(0, FIGURE_CAP);
+    this.state.props = (data.state.props ?? [])
+      .slice(0, 16)
+      .map((raw, i) => normalizeProp(raw, i + 1))
+      .filter((p): p is PropData => p != null);
     this.state.selection = data.state.selection ?? { figureId: this.state.figures[0]?.id ?? null, bone: null };
     this.state.jointLimits = data.state.jointLimits ?? true;
     this.state.showJoints = data.state.showJoints ?? true;
@@ -1713,6 +2001,8 @@ export class PoserEngine {
       this.normalizeFigure(fig);
       this.attachView(fig, false);
     }
+    for (const prop of this.state.props ?? []) this.attachProp(prop);
+    this.nextId = Math.max(0, ...this.ids()) + 1;
     if (data.camera) this.applyCamera(data.camera);
     this.touch();
   }
@@ -1940,6 +2230,7 @@ export class PoserEngine {
         v.mask.color.copy(pngColor(v.data.color));
         v.mesh.material = v.mask;
       }
+      this.paintProps("mask");
     });
   }
 
@@ -1949,6 +2240,7 @@ export class PoserEngine {
         v.mesh.material = v.normal;
         v.mesh.visible = v.data.visible;
       }
+      this.paintProps("normal");
     });
   }
 
