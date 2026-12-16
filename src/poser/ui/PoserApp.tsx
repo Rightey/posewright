@@ -6,6 +6,7 @@ import { FACE_GROUPS, FACE_PRESETS, faceGroupOf } from "../face.ts";
 import { RESOLUTIONS, snapResolution } from "../resolution.ts";
 import { heightLimits } from "../proportions.ts";
 import type { BodyParams, FaceShape, FigureData, GizmoTool, HandPreset, PropData, PropKind, ToePreset } from "../types.ts";
+import type { ReferenceOverlay } from "../reference.ts";
 
 const HANDS: { id: HandPreset; label: string }[] = [
   { id: "open", label: "Open" },
@@ -168,6 +169,7 @@ export function PoserApp() {
                 ) : (
                   <p className="p-3 text-sm text-muted">Add a figure to edit a face.</p>
                 ))}
+              {panel === "figures" && <ReferenceSection engine={engine} reference={engine.getReference()} />}
               {panel === "export" && (
                 <ExportPanel
                   engine={engine}
@@ -470,6 +472,82 @@ function FigurePanel({
               </div>
             </>
           )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function ReferenceSection({ engine, reference }: { engine: PoserEngine; reference: ReferenceOverlay }) {
+  const has = !!reference.src;
+  const pct = (n: number) => `${Math.round(n * 100)}%`;
+  return (
+    <div className="flex flex-col gap-2 border-t border-line p-3">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold">Reference photo</h2>
+        <label title="Choose a photo to show in the view. You can also drop one onto the view. It stays in your browser." className={btn()}>
+          {has ? "Replace photo" : "Load photo"}
+          <input
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void engine.loadReference(file);
+              e.target.value = "";
+            }}
+          />
+        </label>
+      </div>
+      {!has ? (
+        <p className="text-xs text-muted">Load a photo, or drop one onto the view, to match a pose by eye. It is fitted to the export frame and never appears in exports.</p>
+      ) : (
+        <>
+          <p className="truncate text-xs text-muted" title={reference.name}>
+            {reference.name || "Photo"}
+          </p>
+          <div className="flex flex-wrap gap-1">
+            <button
+              type="button"
+              title={reference.visible ? "Hide the reference photo" : "Show the reference photo"}
+              className={btn(!reference.visible)}
+              onClick={() => engine.setReference({ visible: !reference.visible })}
+            >
+              {reference.visible ? "Hide" : "Show"}
+            </button>
+            <button
+              type="button"
+              title={reference.inFront ? "Move the photo behind the figures" : "Draw the photo over the figures"}
+              className={btn(reference.inFront)}
+              onClick={() => engine.setReference({ inFront: !reference.inFront })}
+            >
+              {reference.inFront ? "In front" : "Behind"}
+            </button>
+            <button
+              type="button"
+              title="Mirror the photo left to right"
+              className={btn(reference.flipX)}
+              onClick={() => engine.setReference({ flipX: !reference.flipX })}
+            >
+              Flip
+            </button>
+            <button type="button" title="Fit the photo to the export frame again, centred and not flipped" className={btn()} onClick={() => engine.resetReferencePlacement()}>
+              Fit
+            </button>
+            <button type="button" title="Remove the reference photo" className={btn()} onClick={() => engine.clearReference()}>
+              Remove
+            </button>
+          </div>
+          <Slider label="Opacity" title="How strongly the photo shows" min={0} max={1} step={0.01} value={reference.opacity} display={pct(reference.opacity)} onChange={(v) => engine.setReference({ opacity: v })} onDirty={() => {}} />
+          <Slider label="Scale" title="Size of the photo. 100% fits it inside the export frame." min={0.1} max={5} step={0.01} value={reference.scale} display={pct(reference.scale)} onChange={(v) => engine.setReference({ scale: v })} onDirty={() => {}} />
+          <Slider label="Offset X" title="Move the photo left or right, as a share of the frame width" min={-1} max={1} step={0.005} value={reference.offsetX} display={pct(reference.offsetX)} onChange={(v) => engine.setReference({ offsetX: v })} onDirty={() => {}} />
+          <Slider label="Offset Y" title="Move the photo up or down, as a share of the frame height" min={-1} max={1} step={0.005} value={reference.offsetY} display={pct(reference.offsetY)} onChange={(v) => engine.setReference({ offsetY: v })} onDirty={() => {}} />
+          <p className="text-xs text-muted">
+            {reference.inFront
+              ? "Drawn over the figures. Lower the opacity to see them through it."
+              : "Behind the figures. The backdrop and floor are hidden while it shows."}{" "}
+            Never included in exports. Save scene keeps it.
+          </p>
         </>
       )}
     </div>

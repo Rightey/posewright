@@ -13,6 +13,7 @@ import { headLength, layoutFigure, statureOf, footHeel, TOE_DIGITS } from "./pro
 import { exportCameraFit, snapResolution } from "./resolution.ts";
 import { clone, defaultScene, FIGURE_CAP, FIGURE_COLORS, makeFigure, makeProp, normalizeProp, objectNudgeAxis, scalePropSize } from "./state.ts";
 import { propGeometry } from "./prop.ts";
+import { clampReference, defaultReference, normalizeReference, referenceRect } from "./reference.ts";
 import type { BodyParams } from "./types.ts";
 import { encodeZip } from "./zip.ts";
 
@@ -532,5 +533,47 @@ describe("anima outline", () => {
     assert.deepEqual(at(0, 0), [0, 0, 0]);
     assert.deepEqual(at(5, 5), [55, 95, 175]);
     assert.deepEqual(at(4, 6), [200, 160, 80]);
+  });
+});
+
+describe("reference photo overlay", () => {
+  const crop = { x: 0, y: 0, w: 400, h: 600 };
+  const base = { scale: 1, offsetX: 0, offsetY: 0 };
+
+  it("contains the photo in the export crop and centres it", () => {
+    // Wide photo: limited by width.
+    assert.deepEqual(referenceRect(crop, 800, 400, base), { x: 0, y: 200, w: 400, h: 200 });
+    // Tall photo: limited by height.
+    assert.deepEqual(referenceRect(crop, 300, 900, base), { x: 100, y: 0, w: 200, h: 600 });
+  });
+
+  it("scales about the centre and offsets by a share of the crop", () => {
+    assert.deepEqual(referenceRect(crop, 800, 400, { ...base, scale: 2 }), { x: -200, y: 100, w: 800, h: 400 });
+    const moved = referenceRect(crop, 800, 400, { ...base, offsetX: 0.25, offsetY: -0.1 });
+    assert.equal(moved.x, 100);
+    assert.equal(moved.y, 140);
+  });
+
+  it("clamps settings and keeps defaults for bad values", () => {
+    const c = clampReference({ ...defaultReference(), opacity: 3, scale: 0, offsetX: 9, offsetY: Number.NaN });
+    assert.equal(c.opacity, 1);
+    assert.equal(c.scale, 0.1);
+    assert.equal(c.offsetX, 1);
+    assert.equal(c.offsetY, 0);
+    assert.equal(defaultReference().inFront, false);
+    assert.equal(defaultReference().visible, true);
+  });
+
+  it("restores a saved reference only when it holds an embedded image", () => {
+    const src = "data:image/png;base64,iVBORw0KGgo=";
+    const saved = normalizeReference({ src, opacity: 0.3, inFront: true, name: "pose.jpg" });
+    assert.equal(saved?.src, src);
+    assert.equal(saved?.opacity, 0.3);
+    assert.equal(saved?.inFront, true);
+    assert.equal(saved?.name, "pose.jpg");
+    assert.equal(normalizeReference({ src: "https://example.com/a.png" }), null);
+    assert.equal(normalizeReference({ src: "blob:abc" }), null);
+    assert.equal(normalizeReference(null), null);
+    assert.equal(normalizeReference(undefined), null);
   });
 });
