@@ -315,23 +315,38 @@ export class FigureView {
     }
   }
 
+  /**
+   * Rest origin of a bone. Every bone sits at its segment head, except the hips:
+   * the pelvis ellipsoid's head is its lower end, below the hip joint, so the hips
+   * bone, its pivot and the pelvis landmark sit at the hip joint instead (the
+   * upper-leg head), where they were before the pelvis was extended downward.
+   */
+  private boneOrigin(name: string): Vec3 | undefined {
+    if (name === "hips") {
+      const leg = this.segMap.get("upperLeg.L") ?? this.segMap.get("upperLeg.R");
+      if (leg) return leg.head;
+    }
+    return this.segMap.get(name)?.head;
+  }
+
   private applyRestPositions(withOffset: boolean) {
     for (const seg of this.segments) {
       const bone = this.bones.get(seg.name);
-      if (!bone) continue;
+      const origin = this.boneOrigin(seg.name);
+      if (!bone || !origin) continue;
       if (!seg.parent) {
-        bone.position.set(seg.head.x, seg.head.y, seg.head.z);
+        bone.position.set(origin.x, origin.y, origin.z);
       } else {
-        const p = this.segMap.get(seg.parent)!;
-        bone.position.set(seg.head.x - p.head.x, seg.head.y - p.head.y, seg.head.z - p.head.z);
+        const p = this.boneOrigin(seg.parent)!;
+        bone.position.set(origin.x - p.x, origin.y - p.y, origin.z - p.z);
       }
     }
     if (withOffset) {
       const hips = this.bones.get("hips");
-      const seg = this.segMap.get("hips");
-      if (hips && seg) {
+      const at = this.boneOrigin("hips");
+      if (hips && at) {
         const o = this.data.pelvisOffset;
-        hips.position.set(seg.head.x + o.x, seg.head.y + o.y, seg.head.z + o.z);
+        hips.position.set(at.x + o.x, at.y + o.y, at.z + o.z);
       }
     }
   }
@@ -457,10 +472,10 @@ export class FigureView {
     put("footL", this.data.ikTargets.footL);
     put("footR", this.data.ikTargets.footR);
     put("head", this.data.ikTargets.head);
-    const hips = this.segMap.get("hips");
+    const hips = this.boneOrigin("hips");
     if (hips) {
       const o = this.data.pelvisOffset;
-      put("pelvis", { x: hips.head.x + o.x, y: hips.head.y + o.y, z: hips.head.z + o.z });
+      put("pelvis", { x: hips.x + o.x, y: hips.y + o.y, z: hips.z + o.z });
     }
   }
 
@@ -522,7 +537,8 @@ export class FigureView {
     const seg = this.segMap.get(boneName);
     const bone = this.bones.get(boneName);
     if (!seg || !bone) return null;
-    out.set(seg.tail.x - seg.head.x, seg.tail.y - seg.head.y, seg.tail.z - seg.head.z);
+    const origin = this.boneOrigin(boneName) ?? seg.head;
+    out.set(seg.tail.x - origin.x, seg.tail.y - origin.y, seg.tail.z - origin.z);
     bone.localToWorld(out);
     return out;
   }

@@ -357,7 +357,7 @@ export function makeHumanBody(segments: Segment[], params: BodyParams, boneIndex
   const torso = segmentMap(
     meta.ref.torso[0],
     meta.ref.torso[1],
-    vec(get(cur, "hips").head),
+    vec(get(cur, "upperLeg.L").head),
     vec(get(cur, "chest").tail),
     [ratio(get(cur, "hips").rx0, get(ref, "hips").rx0), 1, ratio(get(cur, "hips").rz0, get(ref, "hips").rz0)],
     [ratio(get(cur, "chest").rx1, get(ref, "chest").rx1), 1, ratio(get(cur, "chest").rz1, get(ref, "chest").rz1)],

@@ -1686,7 +1686,7 @@ export class PoserEngine {
     if (obj instanceof Object && view.targets.has(obj.name)) {
       view.holdTarget = obj.name;
       if (obj.name === "pelvis") {
-        const hips = view.segments.find((s) => s.name === "hips");
+        const hips = view.segments.find((s) => s.name === "upperLeg.L") ?? view.segments.find((s) => s.name === "hips");
         if (hips) {
           view.data.pelvisOffset = {
             x: obj.position.x - hips.head.x,

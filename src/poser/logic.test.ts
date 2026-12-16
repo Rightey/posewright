@@ -13,7 +13,7 @@ import { headLength, layoutFigure, statureOf, footHeel, footSize, TOE_DIGITS } f
 import { buildFigureGeometry, type PartRanges } from "./mesh.ts";
 import { normalizeBodyModel, replacedByParts } from "./bodyParts.ts";
 import { exportCameraFit, snapResolution } from "./resolution.ts";
-import { clone, defaultScene, FIGURE_CAP, FIGURE_COLORS, makeFigure, makeProp, normalizeProp, objectNudgeAxis, scalePropSize } from "./state.ts";
+import { BODY_PRESETS, clone, defaultScene, FIGURE_CAP, FIGURE_COLORS, makeFigure, makeProp, normalizeProp, objectNudgeAxis, scalePropSize } from "./state.ts";
 import { propGeometry } from "./prop.ts";
 import { clampReference, defaultReference, normalizeReference, referenceRect } from "./reference.ts";
 import type { BodyParams } from "./types.ts";
@@ -163,6 +163,119 @@ describe("proportions", () => {
     const order = jointNames();
     assert.equal(order.indexOf("abdomen"), order.indexOf("spine") + 1);
     assert.equal(order.indexOf("chest"), order.indexOf("abdomen") + 1);
+  });
+});
+
+describe("realistic default proportions", () => {
+  const byName = (p: BodyParams) => new Map(layoutFigure(p).map((s) => [s.name, s]));
+  const typical = (sex: number, age: number): BodyParams => ({
+    sex,
+    age,
+    heightCm: age <= 5 ? 110 : age <= 8 ? 128 : 170,
+    mass: 0.5,
+    muscle: 0.5,
+    shoulder: 1,
+    hip: 1,
+    torso: 1,
+    leg: 1,
+  });
+  const preset = (id: string) => BODY_PRESETS.find((b) => b.id === id)!.params;
+
+  it("puts the hip joint and crotch near real heights at every age", () => {
+    const cases: [BodyParams, number, number, number][] = [
+      [typical(0.5, 5), 0.47, 0.495, 0.465],
+      [preset("child"), 0.47, 0.495, 0.465],
+      [typical(0, 25), 0.505, 0.53, 0.49],
+      [typical(1, 25), 0.505, 0.53, 0.49],
+      [preset("adult-f"), 0.505, 0.53, 0.49],
+    ];
+    for (const [params, hipLo, hipHi, crotchHi] of cases) {
+      const segs = layoutFigure(params);
+      const m = new Map(segs.map((s) => [s.name, s]));
+      const H = statureOf(segs);
+      const hip = m.get("upperLeg.L")!.head.y / H;
+      const hips = m.get("hips")!;
+      const crotch = Math.min(hips.head.y, hips.tail.y) / H;
+      assert.ok(hips.tail.y > hips.head.y, "pelvis tail stays above its head");
+      assert.ok(hips.head.y < hip * H, "pelvis reaches below the hip joint");
+      assert.ok(hip > hipLo && hip < hipHi, "hip joint " + hip);
+      assert.ok(crotch < hip - 0.025, "crotch " + crotch + " should sit below the hip joint " + hip);
+      assert.ok(crotch < crotchHi, "crotch " + crotch);
+    }
+  });
+
+  it("keeps adult hips, chest and shoulders near measured breadths", () => {
+    const params = preset("adult-f");
+    const m = byName(params);
+    const H = statureOf(layoutFigure(params));
+    const hipW = (2 * m.get("hips")!.rx0) / H;
+    const chestW = (2 * m.get("chest")!.rx1) / H;
+    assert.ok(hipW > 0.2 && hipW < 0.235, "female hip width " + hipW);
+    assert.ok(chestW < 0.17, "female chest tube width " + chestW);
+    const mp = typical(1, 25);
+    const male = byName(mp);
+    const Hm = statureOf(layoutFigure(mp));
+    const shoulderOuter = (2 * Math.abs(male.get("upperArm.L")!.head.x) + 2 * male.get("upperArm.L")!.rx0) / Hm;
+    assert.ok(shoulderOuter < 0.31, "male shoulder width " + shoulderOuter);
+  });
+
+  it("gives children narrower hips than adults, relative to height", () => {
+    const cp = typical(0.5, 5);
+    const ap = typical(0, 25);
+    const child = byName(cp);
+    const adultF = byName(ap);
+    const cw = (2 * child.get("hips")!.rx0) / statureOf(layoutFigure(cp));
+    const aw = (2 * adultF.get("hips")!.rx0) / statureOf(layoutFigure(ap));
+    assert.ok(cw < aw, "child hips " + cw + " vs adult female " + aw);
+    assert.ok(cw < 0.21, "child hip width " + cw);
+  });
+
+  it("lets the thighs meet under the crotch", () => {
+    for (const id of ["adult-f", "adult-m", "child"]) {
+      const params = preset(id);
+      const m = byName(params);
+      const H = statureOf(layoutFigure(params));
+      const t = m.get("upperLeg.L")!;
+      const inner = (t.head.x - t.rx0) / H;
+      assert.ok(inner < 0.012, id + " thigh gap half-width " + inner);
+    }
+  });
+
+  it("hangs the wrists and fingertips near the right heights", () => {
+    // Rest pose is a T-pose, so the hanging height is the shoulder joint minus the
+    // arm lengths measured along the arm.
+    for (const id of ["adult-f", "adult-m"]) {
+      const params = preset(id);
+      const segs = layoutFigure(params);
+      const m = new Map(segs.map((s) => [s.name, s]));
+      const H = statureOf(segs);
+      const len = (n: string) => {
+        const s = m.get(n)!;
+        return Math.hypot(s.tail.x - s.head.x, s.tail.y - s.head.y, s.tail.z - s.head.z);
+      };
+      const sh = m.get("upperArm.L")!.head;
+      const tipX = Math.max(
+        ...segs
+          .filter((s) => /^(hand|thumb|index|middle|ring|pinky).*\.L$/.test(s.name))
+          .flatMap((s) => [s.head.x, s.tail.x]),
+      );
+      const wrist = (sh.y - len("upperArm.L") - len("lowerArm.L")) / H;
+      const tip = (sh.y - len("upperArm.L") - len("lowerArm.L") - (tipX - m.get("lowerArm.L")!.tail.x)) / H;
+      assert.ok(wrist > 0.45 && wrist < 0.51, id + " wrist height " + wrist);
+      assert.ok(tip > 0.34 && tip < 0.4, id + " fingertip height " + tip);
+    }
+  });
+
+  it("keeps the hips bone and pelvis landmark at the hip joint", () => {
+    for (const id of ["adult-f", "adult-m", "child"]) {
+      const data = makeFigure(1, id);
+      const view = new FigureView(data);
+      const segs = layoutFigure(data.params, data.detailedFeet === true);
+      const hip = segs.find((s) => s.name === "upperLeg.L")!.head;
+      const bone = (view as unknown as { bones: Map<string, { getWorldPosition(v: Vector3): Vector3 }> }).bones.get("hips")!;
+      const w = bone.getWorldPosition(new Vector3());
+      assert.ok(Math.abs(w.y - hip.y) < 1e-6, id + " hips bone y " + w.y + " vs hip joint " + hip.y);
+    }
   });
 });
 
