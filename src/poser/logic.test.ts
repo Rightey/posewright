@@ -801,33 +801,4 @@ describe("makehuman hands and feet", () => {
     assert.equal(makeFigure(1, "adult-m").bodyModel, "makehuman-hands-feet");
   });
 
-  it("builds the detailed body mesh on the same bones, sized by the sliders", () => {
-    const cam = new PerspectiveCamera(35, 1, 0.1, 100);
-    cam.position.set(0.3, 1, 4);
-    cam.lookAt(0, 0.9, 0);
-    cam.updateMatrixWorld(true);
-    const rc = new Raycaster();
-    const top = (preset: string, body: boolean) => {
-      const fig = makeFigure(1, preset);
-      fig.detailedBody = body;
-      const view = new FigureView(fig);
-      view.updateSkeleton(true, null);
-      const ranges = view.mesh.geometry.userData.partRanges as PartRanges;
-      const pos = view.mesh.geometry.getAttribute("position");
-      let maxY = 0;
-      if (ranges.body) for (let i = ranges.body.start; i < ranges.body.start + ranges.body.count; i++) maxY = Math.max(maxY, pos.getY(i));
-      return { view, ranges, maxY, json: openPoseJson([view.samplePose(cam, 768, 768, false, rc)], 768, 768, true) };
-    };
-    const off = top("adult-f", false);
-    const on = top("adult-f", true);
-    assert.equal(off.ranges.body, undefined);
-    assert.ok(on.ranges.body && on.ranges.handL && on.ranges.footR);
-    assert.equal(on.json, off.json);
-    assert.ok(Math.abs(on.view.soleY()) < 0.004, "sole " + on.view.soleY());
-    assert.ok(Math.abs(on.view.surfaceMinY() - on.view.soleY()) < 0.02);
-    const adultTop = on.maxY;
-    const childTop = top("child", true).maxY;
-    assert.ok(Math.abs(adultTop - on.view.data.params.heightCm / 100) < 0.04, "adult top " + adultTop);
-    assert.ok(childTop < adultTop - 0.3, "child top " + childTop);
-  });
 });

@@ -746,20 +746,11 @@ function PosePanel({
         />
         Detailed feet
       </label>
-      <label className="flex min-h-11 items-center gap-2 text-sm" title="On draws the whole figure with the MakeHuman base mesh (CC0), fitted to the body sliders. The skeleton, pose and OpenPose output stay the same.">
-        <input
-          type="checkbox"
-          checked={figure.detailedBody === true}
-          onChange={(e) => engine.setDetailedBody(figure.id, e.target.checked)}
-        />
-        Detailed body mesh
-      </label>
       <label className="text-xs text-muted" title="The surface the figure is drawn with. The skeleton, pose and OpenPose output are the same for every choice.">
         Hands &amp; feet
         <select
           className="mt-1 w-full rounded-sm border border-line bg-bg px-2 py-2 text-sm text-fg"
           value={normalizeBodyModel(figure.bodyModel)}
-          disabled={figure.detailedBody === true}
           onChange={(e) => engine.setBodyModel(figure.id, e.target.value as BodyModel)}
         >
           {BODY_MODELS.map((m) => (

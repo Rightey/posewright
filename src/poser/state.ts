@@ -88,7 +88,6 @@ export function makeFigure(index: number, presetId = "adult-f"): FigureData {
     pelvisOffset: v3(),
     detailedFeet: false,
     bodyModel: DEFAULT_BODY_MODEL,
-    detailedBody: false,
     detailedHead: false,
     face: { ...NEUTRAL_FACE },
     faceOffsets: emptyFaceOffsets(),

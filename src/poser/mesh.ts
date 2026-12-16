@@ -5,16 +5,14 @@ import {
   Uint16BufferAttribute,
   Vector3,
 } from "three";
-import type { BodyParams } from "./types.ts";
+import type { BodyModel, BodyParams } from "./types.ts";
 import {
-  makeHumanBody,
   makeHumanParts,
   replacedByParts,
   seamTapers,
   usesMakeHumanParts,
   type PlacedPart,
   type SeamTaper,
-  type SurfaceModel,
 } from "./bodyParts.ts";
 import type { Segment } from "./proportions.ts";
 import { footHeel } from "./proportions.ts";
@@ -193,15 +191,13 @@ export function buildFigureGeometry(
   segments: Segment[],
   params: BodyParams,
   boneIndex: Map<string, number>,
-  model: SurfaceModel = "tube",
+  model: BodyModel = "tube",
 ): BufferGeometry {
   const b = new Builder();
   const byName = new Map(segments.map((s) => [s.name, s]));
   const parts = usesMakeHumanParts(model);
-  const full = model === "makehuman-full";
-  const tapers = parts && !full ? seamTapers(segments, params) : new Map<string, SeamTaper>();
+  const tapers = parts ? seamTapers(segments, params) : new Map<string, SeamTaper>();
   for (const seg of segments) {
-    if (full) break;
     const bone = boneIndex.get(seg.name);
     if (bone === undefined) continue;
     if (parts && replacedByParts(seg.name)) continue;
@@ -223,7 +219,7 @@ export function buildFigureGeometry(
   // so children stay child-shaped. Geometric, not detailed.
   const chest = byName.get("chest");
   const chestBone = boneIndex.get("chest");
-  if (!full && chest && chestBone !== undefined && params.sex < 0.8 && params.age > 14) {
+  if (chest && chestBone !== undefined && params.sex < 0.8 && params.age > 14) {
     const k = (1 - params.sex) * Math.min(1, (params.age - 14) / 8);
     const y = chest.head.y + (chest.tail.y - chest.head.y) * 0.45;
     const r = chest.rx0 * 0.42 * (0.35 + k);
@@ -245,7 +241,6 @@ export function buildFigureGeometry(
   }
 
   const ranges: PartRanges = {};
-  if (full) ranges.body = b.part(makeHumanBody(segments, params, boneIndex));
   if (parts) {
     for (const p of makeHumanParts(segments, params, boneIndex)) ranges[p.key] = b.part(p);
   }

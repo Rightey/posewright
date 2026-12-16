@@ -1,6 +1,6 @@
 # MakeHuman asset generators
 
-These scripts regenerate `src/poser/makehumanParts.data.ts` and `src/poser/makehumanBody.data.ts`. See `docs/makehuman-assets.md` for the source, license and pipeline.
+This script regenerates `src/poser/makehumanParts.data.ts`. See `docs/makehuman-assets.md` for the source, license and pipeline.
 
 ```sh
 # 1. a work folder with the CC0 MakeHuman sources in src/
@@ -13,7 +13,6 @@ mkdir -p mh-work/src mh-work/pw
 node --experimental-strip-types tools/makehuman/dump-segments.ts mh-work/pw/segments.json
 # 3. build (python3 with numpy scipy trimesh fast-simplification)
 MH_WORK=mh-work python3 tools/makehuman/build_runtime.py src/poser/makehumanParts.data.ts
-MH_WORK=mh-work python3 tools/makehuman/build_body.py src/poser/makehumanBody.data.ts
 ```
 
-Both outputs are deterministic for the same inputs. `MH_BODY_TRIS` sets the body's triangle budget (default 9000).
+The output is deterministic for the same inputs.

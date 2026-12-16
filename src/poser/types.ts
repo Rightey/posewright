@@ -72,8 +72,6 @@ export type FigureData = {
   detailedFeet: boolean;
   /** Surface model. Missing in older files, which then get the current default. */
   bodyModel?: BodyModel;
-  /** Full MakeHuman body mesh ("Detailed body mesh"). Off by default. */
-  detailedBody?: boolean;
   /** Draw the 68 face landmarks on the figure. Off keeps the plain head. */
   detailedHead: boolean;
   /** Deforms the OpenPose face points. The body mesh stays the plain head. */

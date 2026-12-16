@@ -25,7 +25,7 @@ import {
 import type { PerspectiveCamera } from "three";
 import { clampFace, clampFaceOffsets, faceLineIndices, headAnchors, posedLandmarks } from "./face.ts";
 import { solveIk } from "./ik.ts";
-import { normalizeBodyModel, surfaceModel, usesMakeHumanParts } from "./bodyParts.ts";
+import { normalizeBodyModel, usesMakeHumanParts } from "./bodyParts.ts";
 import { buildFigureGeometry, type PartRanges } from "./mesh.ts";
 import type { PersonPose, Keypoint } from "./openpose.ts";
 import { composedEuler, nearestEuler } from "./pose.ts";
@@ -149,7 +149,6 @@ export class FigureView {
     this.data.detailedHead = data.detailedHead === true;
     this.data.detailedFeet = data.detailedFeet === true;
     this.data.bodyModel = normalizeBodyModel(data.bodyModel);
-    this.data.detailedBody = data.detailedBody === true;
     this.beauty = new MeshStandardMaterial({
       color: skinTint(data.color),
       roughness: 0.64,
@@ -242,7 +241,7 @@ export class FigureView {
 
   rebuild(force = false) {
     const detailed = this.data.detailedFeet === true;
-    const model = surfaceModel(this.data);
+    const model = normalizeBodyModel(this.data.bodyModel);
     const key = `${JSON.stringify(this.data.params)}|${detailed ? "toes" : "simple"}|${model}`;
     if (!force && key === this.layoutKey) return;
     this.layoutKey = key;
@@ -678,12 +677,10 @@ export class FigureView {
   }
 
   private hasParts(): boolean {
-    return usesMakeHumanParts(surfaceModel(this.data)) && !!this.mesh.geometry.userData.partRanges;
+    return usesMakeHumanParts(normalizeBodyModel(this.data.bodyModel)) && !!this.mesh.geometry.userData.partRanges;
   }
 
   surfaceMinY(): number {
-    // Full body: the lowest posed vertex anywhere on the figure.
-    if (this.data.detailedBody === true && this.hasParts()) return this.partMinY(["body", "handL", "handR", "footL", "footR"]);
     let min = Infinity;
     const p = new Vector3();
     const front = (name: string) => {

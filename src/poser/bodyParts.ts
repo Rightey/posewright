@@ -5,17 +5,13 @@
  * every pose stay the same. Only the skinned surface changes:
  * - "tube": the original procedural tubes for every body part.
  * - "makehuman-hands-feet": tube body, MakeHuman hands and feet (step 1).
- * - "makehuman-full": the whole MakeHuman body plus those hands and feet. The figure's
- *   "Detailed body mesh" checkbox picks it; the hands-and-feet setting is kept for when it is off.
  *
  * The parts are stored once, for the left side of a default adult (see
  * makehumanParts.data.ts), and are scaled to the figure's proportions and
  * mirrored for the right side here. Everything is embedded, nothing is fetched.
  */
-import { Quaternion, Vector3 } from "three";
-import { MH_BODY } from "./makehumanBody.data.ts";
 import { MH_FOOT_L, MH_HAND_L, type PackedPart } from "./makehumanParts.data.ts";
-import { footSize, layoutFigure, type Segment } from "./proportions.ts";
+import { footSize, type Segment } from "./proportions.ts";
 import type { BodyModel, BodyParams } from "./types.ts";
 
 export const BODY_MODELS: { id: BodyModel; name: string; title: string }[] = [
@@ -29,20 +25,12 @@ export const BODY_MODELS: { id: BodyModel; name: string; title: string }[] = [
 
 export const DEFAULT_BODY_MODEL: BodyModel = "makehuman-hands-feet";
 
-/** What buildFigureGeometry draws: a hands-and-feet choice, or the full MakeHuman body. */
-export type SurfaceModel = BodyModel | "makehuman-full";
-
-/** The surface a figure gets from its two settings. */
-export function surfaceModel(fig: { bodyModel?: BodyModel; detailedBody?: boolean }): SurfaceModel {
-  return fig.detailedBody === true ? "makehuman-full" : normalizeBodyModel(fig.bodyModel);
-}
-
 export function normalizeBodyModel(v: unknown): BodyModel {
   return v === "tube" || v === "makehuman-hands-feet" ? v : DEFAULT_BODY_MODEL;
 }
 
-export function usesMakeHumanParts(model: SurfaceModel | undefined): boolean {
-  return model === "makehuman-full" || normalizeBodyModel(model) === "makehuman-hands-feet";
+export function usesMakeHumanParts(model: BodyModel | undefined): boolean {
+  return normalizeBodyModel(model) === "makehuman-hands-feet";
 }
 
 /** Segments the parts replace. Their bones stay; only their tube or box surface is skipped. */
@@ -107,7 +95,7 @@ function seam(meta: Record<string, unknown>, key: string): number {
 
 /** One placed part, ready to append to the figure geometry. */
 export type PlacedPart = {
-  key: "handL" | "handR" | "footL" | "footR" | "body";
+  key: "handL" | "handR" | "footL" | "footR";
   /** Figure space, rest T-pose. */
   positions: Float32Array;
   normals: Float32Array;
@@ -286,139 +274,4 @@ export function makeHumanParts(segments: Segment[], params: BodyParams, boneInde
     }
   }
   return parts;
-}
-
-// ---------------------------------------------------------------------------
-// Full body ("Detailed body mesh")
-// ---------------------------------------------------------------------------
-
-/** The adult the stored body (and the hand and foot parts) was fitted to. */
-export const REF_PARAMS: BodyParams = { sex: 0.5, age: 30, heightCm: 172, mass: 0.5, muscle: 0.5, shoulder: 1, hip: 1, torso: 1, leg: 1 };
-
-type V3 = [number, number, number];
-const refLayouts = new Map<boolean, Map<string, Segment>>();
-function refLayout(detailedFeet: boolean): Map<string, Segment> {
-  let m = refLayouts.get(detailedFeet);
-  if (!m) {
-    m = new Map(layoutFigure(REF_PARAMS, detailedFeet).map((s) => [s.name, s]));
-    refLayouts.set(detailedFeet, m);
-  }
-  return m;
-}
-
-const vec = (p: { x: number; y: number; z: number }): V3 => [p.x, p.y, p.z];
-const ratio = (a: number, b: number) => (b > 1e-6 ? a / b : 1);
-
-/**
- * Maps a MakeHuman bone (head h, tail t) onto a Posewright segment (H, T): turns it,
- * stretches it along its length, and scales its girth by k0 at the head to k1 at the tail
- * (per world axis, measured before the turn).
- */
-function segmentMap(h: V3, t: V3, H: V3, T: V3, k0: V3, k1: V3) {
-  const d = new Vector3(t[0] - h[0], t[1] - h[1], t[2] - h[2]);
-  const len = d.length() || 1;
-  d.multiplyScalar(1 / len);
-  const D = new Vector3(T[0] - H[0], T[1] - H[1], T[2] - H[2]);
-  const len2 = D.length() || 1;
-  D.multiplyScalar(1 / len2);
-  const q = new Quaternion().setFromUnitVectors(d, D);
-  const r = new Vector3();
-  return (p: V3, out: Vector3) => {
-    r.set(p[0] - h[0], p[1] - h[1], p[2] - h[2]);
-    const a = r.dot(d);
-    r.addScaledVector(d, -a);
-    const s = Math.min(1, Math.max(0, a / len));
-    r.set(r.x * (k0[0] + (k1[0] - k0[0]) * s), r.y * (k0[1] + (k1[1] - k0[1]) * s), r.z * (k0[2] + (k1[2] - k0[2]) * s));
-    r.addScaledVector(d, (a * len2) / len).applyQuaternion(q);
-    out.set(H[0] + r.x, H[1] + r.y, H[2] + r.z);
-  };
-}
-
-/**
- * The full MakeHuman body for a figure, retargeted from MakeHuman's A-pose onto the
- * figure's T-pose bones. Lengths follow the bones; girth follows the tube radii relative
- * to the reference adult (so mass, muscle, sex, age, shoulder and hip all show), and a
- * small chest morph follows sex. Hands and feet come from makeHumanParts.
- */
-export function makeHumanBody(segments: Segment[], params: BodyParams, boneIndex: Map<string, number>): PlacedPart {
-  const body = decode(MH_BODY);
-  const meta = body.meta as { ref: Record<string, [V3, V3]>; breast: string };
-  const breast = bytes(meta.breast);
-  const cur = new Map(segments.map((s) => [s.name, s]));
-  const ref = refLayout(cur.has("hallux1.L"));
-  const get = (m: Map<string, Segment>, n: string) => m.get(n) as Segment;
-  const iso = (k: number): V3 => [k, k, k];
-  const girth = (n: string, end: 0 | 1) => {
-    const a = get(cur, n);
-    const b = get(ref, n);
-    return end === 0 ? ratio(a.rx0 + a.rz0, b.rx0 + b.rz0) : ratio(a.rx1 + a.rz1, b.rx1 + b.rz1);
-  };
-  const maps = new Map<string, ReturnType<typeof segmentMap>>();
-  const torso = segmentMap(
-    meta.ref.torso[0],
-    meta.ref.torso[1],
-    vec(get(cur, "upperLeg.L").head),
-    vec(get(cur, "chest").tail),
-    [ratio(get(cur, "hips").rx0, get(ref, "hips").rx0), 1, ratio(get(cur, "hips").rz0, get(ref, "hips").rz0)],
-    [ratio(get(cur, "chest").rx1, get(ref, "chest").rx1), 1, ratio(get(cur, "chest").rz1, get(ref, "chest").rz1)],
-  );
-  for (const n of ["hips", "spine", "abdomen", "chest"]) maps.set(n, torso);
-  const head = segmentMap(
-    meta.ref.head[0],
-    meta.ref.head[1],
-    vec(get(cur, "neck").head),
-    vec(get(cur, "head").tail),
-    iso(girth("neck", 0)),
-    [ratio(get(cur, "head").rx0, get(ref, "head").rx0), 1, ratio(get(cur, "head").rz0, get(ref, "head").rz0)],
-  );
-  maps.set("neck", head);
-  maps.set("head", head);
-  for (const side of ["L", "R"]) {
-    for (const b of ["upperArm", "lowerArm", "hand", "upperLeg", "lowerLeg", "foot"]) {
-      const n = b + "." + side;
-      const [h, t] = meta.ref[n];
-      const s = get(cur, n);
-      const k0 = b === "hand" || b === "foot" ? 1 : girth(n, 0);
-      const k1 = b === "hand" || b === "foot" ? 1 : girth(n, 1);
-      maps.set(n, segmentMap(h, t, vec(s.head), vec(s.tail), iso(k0), iso(k1)));
-    }
-  }
-  // Chest: fuller for female-leaning adults, flatter for male-leaning ones and children.
-  const adult = Math.min(1, Math.max(0, (params.age - 11) / 7));
-  const chestK = ratio(get(cur, "chest").rz1, get(ref, "chest").rz1);
-  const bulge = ((0.5 - params.sex) * 0.05 * adult - 0.01 * (1 - adult)) * chestK;
-
-  const count = body.local.length / 3;
-  const positions = new Float32Array(count * 3);
-  const skinIndex = new Uint16Array(count * 4);
-  const skinWeight = new Float32Array(count * 4);
-  const bones = body.joints.map((j) => boneIndex.get(j) ?? 0);
-  const fns = body.joints.map((j) => maps.get(j) ?? torso);
-  const p: V3 = [0, 0, 0];
-  const out = new Vector3();
-  for (let i = 0; i < count; i++) {
-    const bw = breast[i] / 255;
-    p[0] = body.local[i * 3];
-    p[1] = body.local[i * 3 + 1] - bw * bulge * 0.35;
-    p[2] = body.local[i * 3 + 2] + bw * bulge;
-    let x = 0;
-    let y = 0;
-    let z = 0;
-    for (let k = 0; k < 4; k++) {
-      const w = body.skinWeight[i * 4 + k] / 255;
-      const j = body.skinIndex[i * 4 + k];
-      skinIndex[i * 4 + k] = w > 0 ? bones[j] : 0;
-      skinWeight[i * 4 + k] = w;
-      if (w <= 0) continue;
-      fns[j](p, out);
-      x += out.x * w;
-      y += out.y * w;
-      z += out.z * w;
-    }
-    positions[i * 3] = x;
-    positions[i * 3 + 1] = y;
-    positions[i * 3 + 2] = z;
-  }
-  const index = new Uint32Array(body.index);
-  return { key: "body", positions, normals: computeNormals(positions, index), skinIndex, skinWeight, index };
 }

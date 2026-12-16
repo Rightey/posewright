@@ -70,7 +70,6 @@ Changing a slider rebuilds the mesh and keeps the current joint rotations.
 ## Body meshes
 
 - **Hands & feet** (Body tab): "MakeHuman hands & feet" (default) draws sculpted hands and feet from the MakeHuman base mesh on the tube body. "Tube (original)" brings back the old tube hands and feet.
-- **Detailed body mesh** (Body tab, per figure, off by default) draws the whole figure with the MakeHuman base mesh, fitted to the body sliders.
 - The skeleton, poses and OpenPose output are the same with every option. The depth, normal, mask and wire exports use whichever mesh is shown.
 - The meshes are CC0 MakeHuman assets embedded in the app, so it still works offline and as one HTML file. See docs/makehuman-assets.md.
 
@@ -133,4 +132,4 @@ If a figure is under about 18% of the frame height, the export panel warns you. 
 
 Posewright is free software, released under the [GNU General Public License v3.0](LICENSE).
 
-The hand, foot and body meshes are derived from the MakeHuman base mesh hm08 and its default skeleton weights, which are CC0 1.0 (public domain). See docs/makehuman-assets.md.
+The hand and foot meshes are derived from the MakeHuman base mesh hm08 and its default skeleton weights, which are CC0 1.0 (public domain). See docs/makehuman-assets.md.

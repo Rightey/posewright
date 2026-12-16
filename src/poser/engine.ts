@@ -721,17 +721,6 @@ export class PoserEngine {
     this.touch();
   }
 
-  /** Turns the full MakeHuman body mesh on or off for a figure. Bones and pose are untouched. */
-  setDetailedBody(id: string, on: boolean) {
-    const view = this.views.find((v) => v.data.id === id);
-    if (!view || (view.data.detailedBody === true) === on) return;
-    this.pushHistory();
-    view.data.detailedBody = on;
-    view.rebuild(true);
-    view.updateSkeleton(this.state.jointLimits, null);
-    this.touch();
-  }
-
   setFace(id: string, patch: Partial<FaceShape>) {
     const fig = this.state.figures.find((f) => f.id === id);
     if (!fig) return;
@@ -781,7 +770,6 @@ export class PoserEngine {
     fig.detailedFeet = fig.detailedFeet === true;
     fig.detailedHead = fig.detailedHead === true;
     fig.bodyModel = normalizeBodyModel(fig.bodyModel);
-    fig.detailedBody = fig.detailedBody === true;
     const turn = fig.rotation;
     if (turn && Number.isFinite(turn.x) && Number.isFinite(turn.y) && Number.isFinite(turn.z)) {
       fig.rotation = { x: turn.x, y: turn.y, z: turn.z };
@@ -2230,7 +2218,6 @@ export class PoserEngine {
       detailedFeet: fig.detailedFeet === true,
       detailedHead: fig.detailedHead === true,
       bodyModel: normalizeBodyModel(fig.bodyModel),
-      detailedBody: fig.detailedBody === true,
       face: clampFace(fig.face),
       faceOffsets: clampFaceOffsets(fig.faceOffsets),
       faceMirror: fig.faceMirror !== false,
@@ -2275,7 +2262,6 @@ export class PoserEngine {
       detailedFeet?: boolean;
       detailedHead?: boolean;
       bodyModel?: BodyModel;
-      detailedBody?: boolean;
       face?: FigureData["face"];
       faceOffsets?: FigureData["faceOffsets"];
       faceMirror?: boolean;
@@ -2301,7 +2287,6 @@ export class PoserEngine {
     if (typeof data.detailedFeet === "boolean") view.data.detailedFeet = data.detailedFeet;
     if (typeof data.detailedHead === "boolean") view.data.detailedHead = data.detailedHead;
     if (typeof data.bodyModel === "string") view.data.bodyModel = normalizeBodyModel(data.bodyModel);
-    if (typeof data.detailedBody === "boolean") view.data.detailedBody = data.detailedBody;
     if (data.face) view.data.face = clampFace(data.face);
     if (data.faceOffsets) view.data.faceOffsets = clampFaceOffsets(data.faceOffsets);
     if (typeof data.faceMirror === "boolean") view.data.faceMirror = data.faceMirror;
