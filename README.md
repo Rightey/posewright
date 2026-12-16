@@ -9,6 +9,14 @@ npm install
 npm run dev
 ```
 
+### Single-file build
+
+```bash
+npm run build:html
+```
+
+This writes `standalone/posewright.html`, one self-contained file with everything inlined. Double-click it to open Posewright in your browser. No Node, server, or internet connection is needed to run it. This build includes only the poser: no sign-in, database, or PWA pieces. The normal `npm run dev` and `npm run build` are unchanged.
+
 `npm run build` writes a static production bundle. Unit tests:
 
 ```bash
