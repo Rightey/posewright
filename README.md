@@ -2,20 +2,29 @@
 
 A local 3D posing bench. Place up to eight procedural human figures, pose them with forward or inverse kinematics, and export pixel-aligned ControlNet conditioning images for ComfyUI. Nothing is downloaded at runtime. The body mesh is generated in the browser.
 
-## Run
+## Quick Start (No Install Needed)
+
+If you just want to use Posewright without Git or Node:
+
+1. **[Download `posewright.html`](https://github.com/Rightey/posewright/releases/latest/download/posewright.html)** (one self-contained file from the [latest release](https://github.com/Rightey/posewright/releases/latest)).
+2. **Double-click `posewright.html`** to open Posewright in your browser.
+
+No installation, server, or internet connection is needed.
+
+## Run from Source
 
 ```bash
 npm install
 npm run dev
 ```
 
-### Single-file build
+### Build the single-file version yourself
 
 ```bash
 npm run build:html
 ```
 
-This writes `standalone/posewright.html`, one self-contained file with everything inlined. Double-click it to open Posewright in your browser. No Node, server, or internet connection is needed to run it. This build includes only the poser: no sign-in, database, or PWA pieces. The normal `npm run dev` and `npm run build` are unchanged.
+This writes `standalone/posewright.html`, one self-contained file with everything inlined. Double-click it to open Posewright in your browser. This build includes only the poser: no sign-in, database, or PWA pieces. The normal `npm run dev` and `npm run build` are unchanged.
 
 `npm run build` writes a static production bundle. Unit tests:
 
