@@ -1,0 +1,3 @@
+/* Standalone build: Vite root is html/, so point Tailwind at the app source. */
+@import "../src/styles.css";
+@source "../src";
