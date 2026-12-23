@@ -9,10 +9,13 @@ import { animaOutline, animaStrokePx } from "./outline.ts";
 import { embedPngText, encodePngRGB, linearRgbToSrgb, readPngText, SCENE_PNG_KEY } from "./png.ts";
 import { mirrorPose, jointNames, jointsToPose, poseToJoints, nearestEuler, limitsFor, POSE_PRESETS, writeHand } from "./pose.ts";
 import { projectToPixel } from "./project.ts";
-import { headLength, layoutFigure, statureOf, footHeel, TOE_DIGITS } from "./proportions.ts";
+import { headLength, layoutFigure, statureOf, footHeel, footSize, TOE_DIGITS } from "./proportions.ts";
+import { buildFigureGeometry, type PartRanges } from "./mesh.ts";
+import { partChoice, replacedByFeet, replacedByHands } from "./bodyParts.ts";
 import { exportCameraFit, snapResolution } from "./resolution.ts";
-import { clone, defaultScene, FIGURE_CAP, FIGURE_COLORS, makeFigure, makeProp, normalizeProp, objectNudgeAxis, scalePropSize } from "./state.ts";
+import { BODY_PRESETS, clone, defaultScene, FIGURE_CAP, FIGURE_COLORS, makeFigure, makeProp, normalizeProp, objectNudgeAxis, scalePropSize } from "./state.ts";
 import { propGeometry } from "./prop.ts";
+import { clampReference, defaultReference, normalizeReference, referenceRect } from "./reference.ts";
 import type { BodyParams } from "./types.ts";
 import { encodeZip } from "./zip.ts";
 
@@ -160,6 +163,119 @@ describe("proportions", () => {
     const order = jointNames();
     assert.equal(order.indexOf("abdomen"), order.indexOf("spine") + 1);
     assert.equal(order.indexOf("chest"), order.indexOf("abdomen") + 1);
+  });
+});
+
+describe("realistic default proportions", () => {
+  const byName = (p: BodyParams) => new Map(layoutFigure(p).map((s) => [s.name, s]));
+  const typical = (sex: number, age: number): BodyParams => ({
+    sex,
+    age,
+    heightCm: age <= 5 ? 110 : age <= 8 ? 128 : 170,
+    mass: 0.5,
+    muscle: 0.5,
+    shoulder: 1,
+    hip: 1,
+    torso: 1,
+    leg: 1,
+  });
+  const preset = (id: string) => BODY_PRESETS.find((b) => b.id === id)!.params;
+
+  it("puts the hip joint and crotch near real heights at every age", () => {
+    const cases: [BodyParams, number, number, number][] = [
+      [typical(0.5, 5), 0.47, 0.495, 0.465],
+      [preset("child"), 0.47, 0.495, 0.465],
+      [typical(0, 25), 0.505, 0.53, 0.49],
+      [typical(1, 25), 0.505, 0.53, 0.49],
+      [preset("adult-f"), 0.505, 0.53, 0.49],
+    ];
+    for (const [params, hipLo, hipHi, crotchHi] of cases) {
+      const segs = layoutFigure(params);
+      const m = new Map(segs.map((s) => [s.name, s]));
+      const H = statureOf(segs);
+      const hip = m.get("upperLeg.L")!.head.y / H;
+      const hips = m.get("hips")!;
+      const crotch = Math.min(hips.head.y, hips.tail.y) / H;
+      assert.ok(hips.tail.y > hips.head.y, "pelvis tail stays above its head");
+      assert.ok(hips.head.y < hip * H, "pelvis reaches below the hip joint");
+      assert.ok(hip > hipLo && hip < hipHi, "hip joint " + hip);
+      assert.ok(crotch < hip - 0.025, "crotch " + crotch + " should sit below the hip joint " + hip);
+      assert.ok(crotch < crotchHi, "crotch " + crotch);
+    }
+  });
+
+  it("keeps adult hips, chest and shoulders near measured breadths", () => {
+    const params = preset("adult-f");
+    const m = byName(params);
+    const H = statureOf(layoutFigure(params));
+    const hipW = (2 * m.get("hips")!.rx0) / H;
+    const chestW = (2 * m.get("chest")!.rx1) / H;
+    assert.ok(hipW > 0.2 && hipW < 0.235, "female hip width " + hipW);
+    assert.ok(chestW < 0.17, "female chest tube width " + chestW);
+    const mp = typical(1, 25);
+    const male = byName(mp);
+    const Hm = statureOf(layoutFigure(mp));
+    const shoulderOuter = (2 * Math.abs(male.get("upperArm.L")!.head.x) + 2 * male.get("upperArm.L")!.rx0) / Hm;
+    assert.ok(shoulderOuter < 0.31, "male shoulder width " + shoulderOuter);
+  });
+
+  it("gives children narrower hips than adults, relative to height", () => {
+    const cp = typical(0.5, 5);
+    const ap = typical(0, 25);
+    const child = byName(cp);
+    const adultF = byName(ap);
+    const cw = (2 * child.get("hips")!.rx0) / statureOf(layoutFigure(cp));
+    const aw = (2 * adultF.get("hips")!.rx0) / statureOf(layoutFigure(ap));
+    assert.ok(cw < aw, "child hips " + cw + " vs adult female " + aw);
+    assert.ok(cw < 0.21, "child hip width " + cw);
+  });
+
+  it("lets the thighs meet under the crotch", () => {
+    for (const id of ["adult-f", "adult-m", "child"]) {
+      const params = preset(id);
+      const m = byName(params);
+      const H = statureOf(layoutFigure(params));
+      const t = m.get("upperLeg.L")!;
+      const inner = (t.head.x - t.rx0) / H;
+      assert.ok(inner < 0.012, id + " thigh gap half-width " + inner);
+    }
+  });
+
+  it("hangs the wrists and fingertips near the right heights", () => {
+    // Rest pose is a T-pose, so the hanging height is the shoulder joint minus the
+    // arm lengths measured along the arm.
+    for (const id of ["adult-f", "adult-m"]) {
+      const params = preset(id);
+      const segs = layoutFigure(params);
+      const m = new Map(segs.map((s) => [s.name, s]));
+      const H = statureOf(segs);
+      const len = (n: string) => {
+        const s = m.get(n)!;
+        return Math.hypot(s.tail.x - s.head.x, s.tail.y - s.head.y, s.tail.z - s.head.z);
+      };
+      const sh = m.get("upperArm.L")!.head;
+      const tipX = Math.max(
+        ...segs
+          .filter((s) => /^(hand|thumb|index|middle|ring|pinky).*\.L$/.test(s.name))
+          .flatMap((s) => [s.head.x, s.tail.x]),
+      );
+      const wrist = (sh.y - len("upperArm.L") - len("lowerArm.L")) / H;
+      const tip = (sh.y - len("upperArm.L") - len("lowerArm.L") - (tipX - m.get("lowerArm.L")!.tail.x)) / H;
+      assert.ok(wrist > 0.45 && wrist < 0.51, id + " wrist height " + wrist);
+      assert.ok(tip > 0.34 && tip < 0.4, id + " fingertip height " + tip);
+    }
+  });
+
+  it("keeps the hips bone and pelvis landmark at the hip joint", () => {
+    for (const id of ["adult-f", "adult-m", "child"]) {
+      const data = makeFigure(1, id);
+      const view = new FigureView(data);
+      const segs = layoutFigure(data.params, data.detailedFeet === true);
+      const hip = segs.find((s) => s.name === "upperLeg.L")!.head;
+      const bone = (view as unknown as { bones: Map<string, { getWorldPosition(v: Vector3): Vector3 }> }).bones.get("hips")!;
+      const w = bone.getWorldPosition(new Vector3());
+      assert.ok(Math.abs(w.y - hip.y) < 1e-6, id + " hips bone y " + w.y + " vs hip joint " + hip.y);
+    }
   });
 });
 
@@ -533,4 +649,178 @@ describe("anima outline", () => {
     assert.deepEqual(at(5, 5), [55, 95, 175]);
     assert.deepEqual(at(4, 6), [200, 160, 80]);
   });
+});
+
+describe("reference photo overlay", () => {
+  const crop = { x: 0, y: 0, w: 400, h: 600 };
+  const base = { scale: 1, offsetX: 0, offsetY: 0 };
+
+  it("contains the photo in the export crop and centres it", () => {
+    // Wide photo: limited by width.
+    assert.deepEqual(referenceRect(crop, 800, 400, base), { x: 0, y: 200, w: 400, h: 200 });
+    // Tall photo: limited by height.
+    assert.deepEqual(referenceRect(crop, 300, 900, base), { x: 100, y: 0, w: 200, h: 600 });
+  });
+
+  it("scales about the centre and offsets by a share of the crop", () => {
+    assert.deepEqual(referenceRect(crop, 800, 400, { ...base, scale: 2 }), { x: -200, y: 100, w: 800, h: 400 });
+    const moved = referenceRect(crop, 800, 400, { ...base, offsetX: 0.25, offsetY: -0.1 });
+    assert.equal(moved.x, 100);
+    assert.equal(moved.y, 140);
+  });
+
+  it("clamps settings and keeps defaults for bad values", () => {
+    const c = clampReference({ ...defaultReference(), opacity: 3, scale: 0, offsetX: 9, offsetY: Number.NaN });
+    assert.equal(c.opacity, 1);
+    assert.equal(c.scale, 0.1);
+    assert.equal(c.offsetX, 1);
+    assert.equal(c.offsetY, 0);
+    assert.equal(defaultReference().inFront, false);
+    assert.equal(defaultReference().visible, true);
+  });
+
+  it("restores a saved reference only when it holds an embedded image", () => {
+    const src = "data:image/png;base64,iVBORw0KGgo=";
+    const saved = normalizeReference({ src, opacity: 0.3, inFront: true, name: "pose.jpg" });
+    assert.equal(saved?.src, src);
+    assert.equal(saved?.opacity, 0.3);
+    assert.equal(saved?.inFront, true);
+    assert.equal(saved?.name, "pose.jpg");
+    assert.equal(normalizeReference({ src: "https://example.com/a.png" }), null);
+    assert.equal(normalizeReference({ src: "blob:abc" }), null);
+    assert.equal(normalizeReference(null), null);
+    assert.equal(normalizeReference(undefined), null);
+  });
+});
+
+describe("makehuman hands and feet", () => {
+  const boneIndexFor = (segs: ReturnType<typeof layoutFigure>) => new Map(segs.map((s, i) => [s.name, i]));
+  const centroid = (geom: ReturnType<typeof buildFigureGeometry>, r: { start: number; count: number }) => {
+    const pos = geom.getAttribute("position");
+    const c = new Vector3();
+    for (let i = r.start; i < r.start + r.count; i++) c.add(new Vector3(pos.getX(i), pos.getY(i), pos.getZ(i)));
+    return c.multiplyScalar(1 / r.count);
+  };
+
+  it("sizes the foot like the detailed foot layout", () => {
+    for (const params of [adult, { ...adult, sex: 0, age: 8, heightCm: 128, mass: 0.2 }, { ...adult, sex: 0.3, mass: 0.9 }]) {
+      const foot = layoutFigure(params, true).find((s) => s.name === "foot.L")!;
+      const size = footSize(params);
+      assert.ok(Math.abs(foot.tail.z - foot.head.z - size.length * 0.55) < 1e-6);
+      assert.ok(Math.abs(foot.rx1 - size.halfWidth) < 1e-6);
+    }
+  });
+
+  it("decodes, places and mirrors the parts in the figure mesh", () => {
+    const segs = layoutFigure(adult, true);
+    const index = boneIndexFor(segs);
+    const geom = buildFigureGeometry(segs, adult, index, { hands: true, feet: true });
+    const ranges = geom.userData.partRanges as PartRanges;
+    assert.deepEqual(Object.keys(ranges).sort(), ["footL", "footR", "handL", "handR"]);
+    const hl = centroid(geom, ranges.handL!);
+    const hr = centroid(geom, ranges.handR!);
+    assert.ok(Math.abs(hl.x + hr.x) < 1e-4 && Math.abs(hl.y - hr.y) < 1e-4 && Math.abs(hl.z - hr.z) < 1e-4);
+    const wrist = segs.find((s) => s.name === "hand.L")!;
+    assert.ok(hl.x > wrist.head.x && hl.x < wrist.head.x + 0.15, `hand centroid ${hl.x}`);
+    const fl = centroid(geom, ranges.footL!);
+    const fr = centroid(geom, ranges.footR!);
+    assert.ok(Math.abs(fl.x + fr.x) < 1e-4 && fl.z > 0);
+    assert.ok(geom.getAttribute("barycentric"));
+    const sw = geom.getAttribute("skinWeight");
+    const si = geom.getAttribute("skinIndex");
+    for (const r of Object.values(ranges)) {
+      for (let i = r!.start; i < r!.start + r!.count; i++) {
+        const sum = sw.getX(i) + sw.getY(i) + sw.getZ(i) + sw.getW(i);
+        assert.ok(Math.abs(sum - 1) < 1e-4);
+        assert.ok(si.getX(i) < segs.length);
+      }
+    }
+    // Every right hand vertex is skinned to right side bones.
+    const names = segs.map((s) => s.name);
+    for (let i = ranges.handR!.start; i < ranges.handR!.start + ranges.handR!.count; i++) {
+      if (sw.getX(i) > 0) assert.ok(names[si.getX(i)].endsWith(".R"), names[si.getX(i)]);
+    }
+  });
+
+  it("keeps the hands and feet independent", () => {
+    const segs = layoutFigure(adult, true);
+    const index = boneIndexFor(segs);
+    const keys = (hands: boolean, feet: boolean) =>
+      Object.keys(buildFigureGeometry(segs, adult, index, { hands, feet }).userData.partRanges as PartRanges).sort();
+    assert.deepEqual(keys(true, false), ["handL", "handR"]);
+    assert.deepEqual(keys(false, true), ["footL", "footR"]);
+    assert.deepEqual(keys(false, false), []);
+  });
+
+  it("maps older files onto the two checkboxes", () => {
+    assert.deepEqual(partChoice({}), { hands: true, feet: false });
+    assert.deepEqual(partChoice({ bodyModel: "makehuman-hands-feet", detailedFeet: true }), { hands: true, feet: true });
+    assert.deepEqual(partChoice({ bodyModel: "tube", detailedFeet: true }), { hands: false, feet: false });
+    assert.deepEqual(partChoice({ bodyModel: "tube", detailedHands: true, detailedFeet: true }), { hands: true, feet: false });
+    assert.deepEqual(partChoice({ detailedHands: false, detailedFeet: true }), { hands: false, feet: true });
+    const fig = makeFigure(1, "adult-m");
+    assert.equal(fig.detailedHands, true);
+    assert.equal(fig.detailedFeet, false);
+  });
+
+  it("binds the toes to the foot when the toe joints are off", () => {
+    const segs = layoutFigure(adult, false);
+    const index = boneIndexFor(segs);
+    const geom = buildFigureGeometry(segs, adult, index, { hands: true, feet: true });
+    const ranges = geom.userData.partRanges as PartRanges;
+    const si = geom.getAttribute("skinIndex");
+    const sw = geom.getAttribute("skinWeight");
+    const used = new Set<string>();
+    for (let i = ranges.footL!.start; i < ranges.footL!.start + ranges.footL!.count; i++) {
+      for (let k = 0; k < 4; k++) {
+        const w = [sw.getX(i), sw.getY(i), sw.getZ(i), sw.getW(i)][k];
+        if (w > 0) used.add(segs[[si.getX(i), si.getY(i), si.getZ(i), si.getW(i)][k]].name);
+      }
+    }
+    assert.ok(used.has("foot.L"));
+    for (const n of used) assert.ok(["foot.L", "lowerLeg.L"].includes(n), n);
+  });
+
+  it("keeps the tube hands and feet when asked, and skips the replaced tubes otherwise", () => {
+    const segs = layoutFigure(adult, true);
+    const index = boneIndexFor(segs);
+    const tube = buildFigureGeometry(segs, adult, index);
+    assert.deepEqual(tube.userData.partRanges, {});
+    assert.ok(replacedByHands("index3.R") && replacedByHands("hand.L") && !replacedByHands("foot.L"));
+    assert.ok(replacedByFeet("hallux2.L") && replacedByFeet("foot.L") && !replacedByFeet("hand.R"));
+    assert.ok(!replacedByHands("lowerArm.L") && !replacedByFeet("lowerLeg.R"));
+    const mh = buildFigureGeometry(segs, adult, index, { hands: true, feet: true });
+    assert.ok(mh.getAttribute("position").count < tube.getAttribute("position").count * 2);
+  });
+
+  it("stands on the floor and leaves the OpenPose keypoints alone", () => {
+    const cam = new PerspectiveCamera(35, 1, 0.1, 100);
+    cam.position.set(0.3, 1, 4);
+    cam.lookAt(0, 0.9, 0);
+    cam.updateMatrixWorld(true);
+    const rc = new Raycaster();
+    const sample = (hands: boolean, detailed: boolean) => {
+      const fig = makeFigure(1, "adult-f");
+      fig.detailedHands = hands;
+      fig.detailedFeet = detailed;
+      writeHand(fig.pose, "L", "fist");
+      const view = new FigureView(fig);
+      view.updateSkeleton(true, null);
+      return { view, json: openPoseJson([view.samplePose(cam, 768, 768, false, rc)], 768, 768, true) };
+    };
+    for (const detailed of [false, true]) {
+      const a = sample(false, detailed);
+      const b = sample(true, detailed);
+      assert.equal(a.json, b.json);
+      // Tube feet stand at the floor. Relaxed toes curl the MakeHuman toe pads about a centimeter
+      // below it, and soleY reports that real low point so snap-to-ground lifts the figure.
+      // The sole depends on the feet only, not on the hands.
+      assert.equal(a.view.soleY(), b.view.soleY());
+      if (!detailed) assert.ok(Math.abs(a.view.soleY()) < 0.01, "tube sole " + a.view.soleY());
+      const sole = b.view.soleY();
+      assert.ok(detailed ? sole < 0 && sole > -0.02 : Math.abs(sole) < 0.01, "sole " + sole);
+      assert.ok(Number.isFinite(b.view.surfaceMinY()));
+    }
+  });
+
 });

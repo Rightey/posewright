@@ -25,7 +25,8 @@ import {
 import type { PerspectiveCamera } from "three";
 import { clampFace, clampFaceOffsets, faceLineIndices, headAnchors, posedLandmarks } from "./face.ts";
 import { solveIk } from "./ik.ts";
-import { buildFigureGeometry } from "./mesh.ts";
+import { partChoice } from "./bodyParts.ts";
+import { buildFigureGeometry, type PartRanges } from "./mesh.ts";
 import type { PersonPose, Keypoint } from "./openpose.ts";
 import { composedEuler, nearestEuler } from "./pose.ts";
 import { headLength, layoutFigure, segmentMap, footHeel, TOE_DIGITS, type Segment } from "./proportions.ts";
@@ -239,7 +240,8 @@ export class FigureView {
 
   rebuild(force = false) {
     const detailed = this.data.detailedFeet === true;
-    const key = `${JSON.stringify(this.data.params)}|${detailed ? "toes" : "simple"}`;
+    const choice = partChoice(this.data);
+    const key = `${JSON.stringify(this.data.params)}|${detailed ? "toes" : "simple"}|${choice.hands ? "mh-hands" : "tube-hands"}|${choice.feet ? "mh-feet" : "tube-feet"}`;
     if (!force && key === this.layoutKey) return;
     this.layoutKey = key;
     this.segments = layoutFigure(this.data.params, detailed);
@@ -249,7 +251,7 @@ export class FigureView {
     for (const b of this.boneList) b.quaternion.identity();
     this.mesh.updateWorldMatrix(true, true);
     const index = new Map(this.boneList.map((b, i) => [b.name, i]));
-    const geom = buildFigureGeometry(this.segments, this.data.params, index);
+    const geom = buildFigureGeometry(this.segments, this.data.params, index, choice);
     this.mesh.geometry.dispose();
     this.mesh.geometry = geom;
     this.mesh.material = this.beauty;
@@ -311,23 +313,38 @@ export class FigureView {
     }
   }
 
+  /**
+   * Rest origin of a bone. Every bone sits at its segment head, except the hips:
+   * the pelvis ellipsoid's head is its lower end, below the hip joint, so the hips
+   * bone, its pivot and the pelvis landmark sit at the hip joint instead (the
+   * upper-leg head), where they were before the pelvis was extended downward.
+   */
+  private boneOrigin(name: string): Vec3 | undefined {
+    if (name === "hips") {
+      const leg = this.segMap.get("upperLeg.L") ?? this.segMap.get("upperLeg.R");
+      if (leg) return leg.head;
+    }
+    return this.segMap.get(name)?.head;
+  }
+
   private applyRestPositions(withOffset: boolean) {
     for (const seg of this.segments) {
       const bone = this.bones.get(seg.name);
-      if (!bone) continue;
+      const origin = this.boneOrigin(seg.name);
+      if (!bone || !origin) continue;
       if (!seg.parent) {
-        bone.position.set(seg.head.x, seg.head.y, seg.head.z);
+        bone.position.set(origin.x, origin.y, origin.z);
       } else {
-        const p = this.segMap.get(seg.parent)!;
-        bone.position.set(seg.head.x - p.head.x, seg.head.y - p.head.y, seg.head.z - p.head.z);
+        const p = this.boneOrigin(seg.parent)!;
+        bone.position.set(origin.x - p.x, origin.y - p.y, origin.z - p.z);
       }
     }
     if (withOffset) {
       const hips = this.bones.get("hips");
-      const seg = this.segMap.get("hips");
-      if (hips && seg) {
+      const at = this.boneOrigin("hips");
+      if (hips && at) {
         const o = this.data.pelvisOffset;
-        hips.position.set(seg.head.x + o.x, seg.head.y + o.y, seg.head.z + o.z);
+        hips.position.set(at.x + o.x, at.y + o.y, at.z + o.z);
       }
     }
   }
@@ -453,10 +470,10 @@ export class FigureView {
     put("footL", this.data.ikTargets.footL);
     put("footR", this.data.ikTargets.footR);
     put("head", this.data.ikTargets.head);
-    const hips = this.segMap.get("hips");
+    const hips = this.boneOrigin("hips");
     if (hips) {
       const o = this.data.pelvisOffset;
-      put("pelvis", { x: hips.head.x + o.x, y: hips.head.y + o.y, z: hips.head.z + o.z });
+      put("pelvis", { x: hips.x + o.x, y: hips.y + o.y, z: hips.z + o.z });
     }
   }
 
@@ -518,7 +535,8 @@ export class FigureView {
     const seg = this.segMap.get(boneName);
     const bone = this.bones.get(boneName);
     if (!seg || !bone) return null;
-    out.set(seg.tail.x - seg.head.x, seg.tail.y - seg.head.y, seg.tail.z - seg.head.z);
+    const origin = this.boneOrigin(boneName) ?? seg.head;
+    out.set(seg.tail.x - origin.x, seg.tail.y - origin.y, seg.tail.z - origin.z);
     bone.localToWorld(out);
     return out;
   }
@@ -638,6 +656,40 @@ export class FigureView {
    * Lowest world Y of the surfaces that rest on the floor in a prone pose:
    * the front of the hips and thighs, the hands, and the feet.
    */
+  /** Lowest posed world Y over the MakeHuman part vertices, or Infinity if the figure has none of them. */
+  private partMinY(keys: (keyof PartRanges)[]): number {
+    const ranges = this.mesh.geometry.userData.partRanges as PartRanges | undefined;
+    if (!ranges) return Infinity;
+    this.mesh.updateWorldMatrix(true, true);
+    const v = new Vector3();
+    let min = Infinity;
+    for (const key of keys) {
+      const r = ranges[key];
+      if (!r) continue;
+      for (let i = r.start; i < r.start + r.count; i++) {
+        this.mesh.getVertexPosition(i, v);
+        v.applyMatrix4(this.mesh.matrixWorld);
+        if (v.y < min) min = v.y;
+      }
+    }
+    return min;
+  }
+
+  /** True when the figure's mesh has any MakeHuman part ranges recorded. */
+  private hasParts(): boolean {
+    return !!this.mesh.geometry.userData.partRanges;
+  }
+
+  private hasHandParts(): boolean {
+    const r = this.mesh.geometry.userData.partRanges as PartRanges | undefined;
+    return !!r && (!!r.handL || !!r.handR);
+  }
+
+  private hasFootParts(): boolean {
+    const r = this.mesh.geometry.userData.partRanges as PartRanges | undefined;
+    return !!r && (!!r.footL || !!r.footR);
+  }
+
   surfaceMinY(): number {
     let min = Infinity;
     const p = new Vector3();
@@ -649,7 +701,17 @@ export class FigureView {
     front("hips");
     front("upperLeg.L");
     front("upperLeg.R");
-    for (const name of ["hand.L", "hand.R", "middle3.L", "middle3.R", "foot.L", "foot.R"]) {
+    // MakeHuman parts use their real lowest vertex; tube hands and feet keep the bone estimates.
+    const hands = this.hasHandParts();
+    const feet = this.hasFootParts();
+    if (hands || feet) {
+      min = Math.min(min, this.partMinY([...(hands ? ["handL", "handR"] as const : []), ...(feet ? ["footL", "footR"] as const : [])]));
+    }
+    const names = [
+      ...(hands ? [] : ["hand.L", "hand.R", "middle3.L", "middle3.R"]),
+      ...(feet ? [] : ["foot.L", "foot.R"]),
+    ];
+    for (const name of names) {
       if (this.tipWorld(name, p)) min = Math.min(min, p.y);
     }
     return min;
@@ -657,6 +719,8 @@ export class FigureView {
 
   /** Lowest sole estimate in world Y, for snap-to-ground. */
   soleY(): number {
+    // MakeHuman feet: the sole is the real surface, so use its lowest posed vertex.
+    if (this.hasFootParts()) return this.partMinY(["footL", "footR"]);
     let min = Infinity;
     const p = new Vector3();
     for (const side of ["L", "R"] as const) {

@@ -30,6 +30,7 @@ export type BodyParams = {
   leg: number;
 };
 
+
 export type HandPreset = "open" | "relaxed" | "fist" | "point" | "grip";
 export type ToePreset = "open" | "relaxed" | "curl";
 
@@ -61,8 +62,18 @@ export type FigureData = {
   ikTargets: IkTargets;
   /** Added to the rest hip position. Lets a crouch drop the pelvis while feet stay put. */
   pelvisOffset: Vec3;
-  /** Heel and individual toes. Off is the original single-bone foot. */
+  /**
+   * Heel and individual toes, drawn with the MakeHuman foot. Off is the original
+   * single-bone tube foot.
+   */
   detailedFeet: boolean;
+  /** MakeHuman hands. Off is the original tube hands. Missing in older files, which then get the default (on). */
+  detailedHands?: boolean;
+  /**
+   * Legacy field from the old "Hands & feet" dropdown, only read when loading older files
+   * (see partChoice). Dropped once a figure is normalized.
+   */
+  bodyModel?: string;
   /** Draw the 68 face landmarks on the figure. Off keeps the plain head. */
   detailedHead: boolean;
   /** Deforms the OpenPose face points. The body mesh stays the plain head. */

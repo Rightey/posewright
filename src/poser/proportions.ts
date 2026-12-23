@@ -123,7 +123,7 @@ export function layoutFigure(raw: BodyParams, detailedFeet = true): Segment[] {
   const neckF = sample(age, [0.03, 0.033, 0.037, 0.042, 0.042, 0.04, 0.038]);
   const footF = sample(age, [0.038, 0.04, 0.042, 0.043, 0.043, 0.044, 0.045]);
   // Hip-joint height (trochanter) as a fraction of stature. Children are leg-short.
-  const hipF = sample(age, [0.46, 0.5, 0.525, 0.532, 0.53, 0.52, 0.505]);
+  const hipF = sample(age, [0.484, 0.512, 0.52, 0.52, 0.518, 0.512, 0.5]);
   const shankShare = sample(age, [0.46, 0.48, 0.5, 0.505, 0.5, 0.495, 0.49]);
 
   let foot = footF;
@@ -157,40 +157,66 @@ export function layoutFigure(raw: BodyParams, detailedFeet = true): Segment[] {
 
   const shoulderW =
     H *
-    lerp(0.218, 0.258, sex) *
-    sample(age, [0.9, 0.95, 1, 1, 1, 0.98, 0.95]) *
+    lerp(0.205, 0.212, sex) *
+    sample(age, [0.92, 0.96, 1, 1, 1, 0.98, 0.95]) *
     p.shoulder;
   const hipW =
-    H * lerp(0.195, 0.162, sex) * sample(age, [1.06, 1.0, 0.98, 1, 1.0, 1.03, 1.06]) * p.hip;
+    H * lerp(0.166, 0.152, sex) * sample(age, [0.9, 0.93, 0.97, 1, 1.0, 1.03, 1.06]) * p.hip;
+  // Waist breadth used to follow hipW; keep its old scale so narrowing the hips
+  // does not pinch the waist (ANSUR II waist breadth ~18.5% of stature).
+  const waistBase = H * lerp(0.195, 0.162, sex) * sample(age, [1.0, 1.0, 0.98, 1, 1.0, 1.03, 1.06]) * p.hip;
 
   const mass = p.mass;
   const muscle = p.muscle;
   const slim = 0.78 + mass * 0.85;
   const msc = 0.82 + muscle * 0.6;
 
-  const rawThigh = H * 0.055 * slim * (0.88 + muscle * 0.28);
+  const rawThigh = H * 0.06 * slim * (0.88 + muscle * 0.28);
   const kneeR = H * 0.038 * (0.9 + mass * 0.25) * (0.9 + muscle * 0.2);
   const ankleR = H * 0.026 * (0.9 + mass * 0.15);
   const armR = H * 0.03 * msc * (0.88 + mass * 0.22);
   const elbowR = H * 0.024 * msc;
   const wristR = H * 0.018 * (0.9 + muscle * 0.15);
   const neckR = H * 0.028 * (0.88 + mass * 0.4);
-  const waistRx = hipW * 0.46 * (0.7 + mass * 0.75);
+  const waistRx = waistBase * 0.46 * (0.7 + mass * 0.75);
   const waistRz = H * 0.058 * (0.68 + mass * 1.05);
-  const chestRx = H * lerp(0.085, 0.1, sex) * (0.82 + mass * 0.45) * (1 + muscle * 0.08);
+  const chestRx =
+    H * lerp(0.066, 0.077, sex) * sample(age, [0.9, 0.93, 0.98, 1, 1, 1, 1]) * (0.82 + mass * 0.45) * (1 + muscle * 0.08);
   const chestRz = H * lerp(0.07, 0.078, sex) * (0.8 + mass * 0.6);
-  const pelvisRx = hipW * 0.62;
+  const pelvisRx = hipW * lerp(0.65, 0.64, sex);
   const pelvisRz = H * 0.07 * (0.85 + mass * 0.45);
 
-  const upperArm = H * sample(age, [0.16, 0.17, 0.18, 0.186, 0.186, 0.182, 0.176]) * lerp(0.98, 1.02, sex);
-  const forearm = H * sample(age, [0.128, 0.136, 0.142, 0.146, 0.146, 0.142, 0.138]) * lerp(0.97, 1.02, sex);
+  const upperArm = H * sample(age, [0.17, 0.181, 0.191, 0.197, 0.197, 0.193, 0.187]) * lerp(0.98, 1.02, sex);
+  const forearm = H * sample(age, [0.136, 0.144, 0.151, 0.155, 0.155, 0.151, 0.147]) * lerp(0.97, 1.02, sex);
   const handLen = H * sample(age, [0.09, 0.098, 0.104, 0.108, 0.108, 0.105, 0.1]);
 
   const segments: Segment[] = [];
   const hip: Vec3 = { x: 0, y: yHip, z: 0 };
   const midRx = waistRx + (chestRx - waistRx) * 0.35;
   const midRz = waistRz + (chestRz - waistRz) * 0.35;
-  add(segments, "hips", null, hip, { x: 0, y: yHip + torso * 0.09, z: 0 }, pelvisRx, pelvisRx, pelvisRz, pelvisRz, "ellipsoid", 10, 8);
+  // Pelvis: the ellipsoid spans between its head and its tail, widest in between.
+  // Its tail stays above its head, as before. It used to start at the hip joint, so
+  // it was a thin plate sitting on top of the thighs and the crotch was at hip-joint
+  // height. Move its head down below the hip joint and keep its tail where it was,
+  // so it grows taller and its centre shifts down, rounding between the thighs
+  // toward the crotch (ANSUR II crotch height ~48% of stature; the visible crotch
+  // is a little lower, where the thighs separate). The hips bone, pivot and pelvis
+  // landmark stay at the hip joint (figure.ts places them at the upper-leg head).
+  const pelvisDrop = H * sample(age, [0.03, 0.036, 0.04, 0.042, 0.042, 0.041, 0.04]);
+  add(
+    segments,
+    "hips",
+    null,
+    { x: 0, y: yHip - pelvisDrop, z: 0 },
+    { x: 0, y: yHip + torso * 0.09, z: 0 },
+    pelvisRx,
+    pelvisRx,
+    pelvisRz,
+    pelvisRz,
+    "ellipsoid",
+    10,
+    8,
+  );
 
   add(
     segments,
@@ -266,7 +292,9 @@ export function layoutFigure(raw: BodyParams, detailedFeet = true): Segment[] {
     12,
   );
 
-  const hipSpread = hipW * 0.38;
+  // Legs sit closer together than before (was 0.38) so the thighs meet at the crotch
+  // instead of leaving a wide gap; the thigh radius is capped at the pelvis edge.
+  const hipSpread = hipW * 0.27;
   const shSpread = shoulderW * 0.5;
 
   const arm = (
@@ -306,9 +334,12 @@ export function layoutFigure(raw: BodyParams, detailedFeet = true): Segment[] {
     const aj: Vec3 = { x: sign * hipSpread, y: yAnkle, z: 0 };
     // The hip is the limit. A muscular tube used to grow past the pelvis and
     // read as a shelf. The top meets the pelvis; the knee stays no wider.
-    const thighCap = Math.max(kneeR * 0.9, pelvisRx + 0.012 - hipSpread);
+    // Thighs may fill the pelvis out to its edge (they used to be capped short of
+    // it, which left them thin with a wide gap). Past the edge they would stick
+    // out as a shelf, so the outer edge stays the limit.
+    const thighCap = Math.max(kneeR * 0.9, pelvisRx + 0.004 - hipSpread);
     const thighR = Math.min(rawThigh, thighCap);
-    const thighHipR = Math.min(thighR, Math.max(0.02, pelvisRx - hipSpread + 0.008));
+    const thighHipR = Math.min(thighR, Math.max(0.02, pelvisRx - hipSpread + 0.004));
     const thighKneeRx = Math.min(kneeR * 1.15, thighHipR);
     const thighKneeRz = Math.min(kneeR, thighHipR * 0.95);
     add(segments, `upperLeg.${side}`, "hips", hj, kj, thighHipR, thighKneeRx, thighHipR * 0.95, thighKneeRz, "tube", 8, 5);
@@ -361,6 +392,19 @@ export function layoutFigure(raw: BodyParams, detailedFeet = true): Segment[] {
   addLeg("R", -1);
 
   return segments;
+}
+
+/**
+ * Foot length and ball width for the detailed foot, in meters. Same numbers
+ * layoutFigure uses, so parts that are not built from the toe bones (the
+ * MakeHuman foot, or a figure with simple feet) can still size themselves.
+ */
+export function footSize(raw: BodyParams): { length: number; halfWidth: number } {
+  const p = clampParams(raw);
+  const H = p.heightCm / 100;
+  const length = H * sample(p.age, [0.158, 0.156, 0.152, 0.15, 0.15, 0.149, 0.147]) * lerp(0.96, 1.03, p.sex);
+  const halfWidth = H * 0.03 * (0.92 + p.mass * 0.16) * lerp(0.94, 1, p.sex);
+  return { length, halfWidth };
 }
 
 export const TOE_DIGITS: { name: string; bones: number }[] = [

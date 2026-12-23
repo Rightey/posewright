@@ -86,6 +86,7 @@ export function makeFigure(index: number, presetId = "adult-f"): FigureData {
     ikTargets: { ...ZERO_TARGETS, handL: v3(), handR: v3(), footL: v3(), footR: v3(), head: v3(), pelvis: v3() },
     pelvisOffset: v3(),
     detailedFeet: false,
+    detailedHands: true,
     detailedHead: false,
     face: { ...NEUTRAL_FACE },
     faceOffsets: emptyFaceOffsets(),

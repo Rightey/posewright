@@ -67,6 +67,13 @@ The mesh is a `SkinnedMesh` of lofted tubes and ellipsoids, roughly a few thousa
 
 Changing a slider rebuilds the mesh and keeps the current joint rotations.
 
+## Hands and feet
+
+- **Detailed hands** (Body tab, per figure, on by default) draws the MakeHuman hands. Off brings back the original tube hands.
+- **Detailed feet** (Body tab, per figure, off by default) draws the MakeHuman feet and adds the heel and toe joints. Off is the original single-bone tube foot.
+- Detailed hands never changes the skeleton, poses or OpenPose output. Detailed feet adds the toe joints, so it changes the foot and toe OpenPose points, as it always did. The depth, normal, mask and wire exports use whichever mesh is shown.
+- The meshes are CC0 MakeHuman assets embedded in the app, so it still works offline and as one HTML file. See docs/makehuman-assets.md.
+
 ## Poses
 
 Rest is a T-pose. Joints are XYZ Euler degrees in that frame (see the comment at the top of `src/poser/pose.ts`). The pose panel lists joints in an accordion, one region open at a time; Tab still walks the full list and opens the group it lands in. Type a degree into X, Y, or Z, or nudge with the arrow keys (comma and period change Z). FK attaches a rotation gizmo to the selected joint. IK solves arms and legs with a two-bone law-of-cosines solver (elbows bend back, knees bend forward) and the spine/neck with FABRIK. Editing a joint that IK is driving turns IK off and keeps the pose, so the number you type stays. Joint limits are on by default; uncheck **Joint limits** in the pose panel for a full turn on every axis. Mirror copies one side onto the other.
@@ -74,6 +81,12 @@ Rest is a T-pose. Joints are XYZ Euler degrees in that frame (see the comment at
 **Save angles** writes every joint as XYZ degrees (`joints` in the JSON, plus the same data as `pose`). **Load angles** reads that file, or an older pose file that only has `pose`. **Save figure** / **Load figure** also store the body sliders, scale, and placement so you can swap a character back in. Save scene still stores everyone.
 
 Turn **Body mesh** off to draw sticks and joint dots instead of the skinned body. That skips the mesh on the GPU, which helps a slow machine. Exports still render the solid body.
+
+## Reference photo
+
+The **Figures** tab has a **Reference photo** section at the bottom. **Load photo** opens a picture, or drop an image file onto the view. The photo is fitted inside the export frame (the crop) and centred. **Opacity**, **Scale**, **Offset X**, and **Offset Y** adjust it, **Flip** mirrors it left to right, **Hide**/**Show** toggles it, and **Fit** puts it back to the fitted, centred placement. **Behind** (the default) puts the photo under the figures; while it shows there, the backdrop and floor are hidden in the live view so the photo can be seen. **In front** draws it over the figures. **Remove** clears it.
+
+The photo is a layer in the page, not part of the 3D scene, so it never appears in any export or in the preview strip. It is read in the browser and never uploaded. **Save scene** stores the photo and its settings inside the scene PNG, and **Load scene** brings them back.
 
 Built-in poses: T-pose, A-pose, standing, walking, running, sitting, crouching, arms raised, fighting stance, toe touch. Hand presets: open, relaxed, fist, point, grip. With detailed feet on, toe presets are straight, relaxed, and curl. Toe curl is the X axis on both feet. Positive X on the lower torso, mid torso, and chest all pitch forward; share a deep bend across them.
 
@@ -119,3 +132,5 @@ If a figure is under about 18% of the frame height, the export panel warns you. 
 ## License
 
 Posewright is free software, released under the [GNU General Public License v3.0](LICENSE).
+
+The hand and foot meshes are derived from the MakeHuman base mesh hm08 and its default skeleton weights, which are CC0 1.0 (public domain). See docs/makehuman-assets.md.
