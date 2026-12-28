@@ -69,7 +69,7 @@ Changing a slider rebuilds the mesh and keeps the current joint rotations.
 
 ## Hands and feet
 
-- **Detailed hands** (Body tab, per figure, on by default) draws the MakeHuman hands. Off brings back the original tube hands.
+- **Detailed hands** (Body tab, per figure, off by default) draws the MakeHuman hands. Off is the original tube hands.
 - **Detailed feet** (Body tab, per figure, off by default) draws the MakeHuman feet and adds the heel and toe joints. Off is the original single-bone tube foot.
 - Detailed hands never changes the skeleton, poses or OpenPose output. Detailed feet adds the toe joints, so it changes the foot and toe OpenPose points, as it always did. The depth, normal, mask and wire exports use whichever mesh is shown.
 - The meshes are CC0 MakeHuman assets embedded in the app, so it still works offline and as one HTML file. See docs/makehuman-assets.md.
@@ -84,7 +84,7 @@ Turn **Body mesh** off to draw sticks and joint dots instead of the skinned body
 
 ## Reference photo
 
-The **Figures** tab has a **Reference photo** section at the bottom. **Load photo** opens a picture, or drop an image file onto the view. The photo is fitted inside the export frame (the crop) and centred. **Opacity**, **Scale**, **Offset X**, and **Offset Y** adjust it, **Flip** mirrors it left to right, **Hide**/**Show** toggles it, and **Fit** puts it back to the fitted, centred placement. **Behind** (the default) puts the photo under the figures; while it shows there, the backdrop and floor are hidden in the live view so the photo can be seen. **In front** draws it over the figures. **Remove** clears it.
+The **Figures** tab has a **Reference photo** section at the bottom. **Load photo** opens a picture, or drop an image file onto the view. The photo is fitted inside the export frame (the crop) and centred. **Opacity**, **Scale**, **Offset X**, and **Offset Y** adjust it, **Flip** mirrors it left to right, **Hide**/**Show** toggles it, and **Fit** puts it back to the fitted, centred placement. **Behind** (the default) puts the photo under the figures; while it shows there, the backdrop and floor are hidden in the live view so the photo can be seen. **In front** draws it over the figures. **Remove** clears it. **Match pose** reads the person with MediaPipe, in the browser, and poses the selected figure. The model downloads the first time. Fingers and toes are left as they were, and the result is a starting point.
 
 The photo is a layer in the page, not part of the 3D scene, so it never appears in any export or in the preview strip. It is read in the browser and never uploaded. **Save scene** stores the photo and its settings inside the scene PNG, and **Load scene** brings them back.
 

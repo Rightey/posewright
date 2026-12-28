@@ -89,8 +89,13 @@ varying float vViewZ;
 uniform float uNear;
 uniform float uFar;
 void main() {
-  float d = clamp((vViewZ - uNear) / max(0.0001, uFar - uNear), 0.0, 1.0);
-  float w = 1.0 - d;
+  // Inverse depth, the curve depth models are trained on. The fit is already
+  // tight on the figure, so this adds roundness instead of handing the range to a close prop.
+  float z = max(vViewZ, 0.05);
+  float inv = 1.0 / z;
+  float d = clamp((inv - 1.0 / uFar) / max(0.0001, 1.0 / uNear - 1.0 / uFar), 0.0, 1.0);
+  // Surfaces stay in 0.35..1. Pure black is only the empty background.
+  float w = mix(0.35, 1.0, d);
   gl_FragColor = vec4(w, w, w, 1.0);
 }
 `;
@@ -101,6 +106,52 @@ export function createDepthMaterial(): ShaderMaterial {
     vertexShader: DEPTH_VERT,
     fragmentShader: DEPTH_FRAG,
   });
+}
+
+const DEPTH_PAD = 0.08;
+const PROP_EXTEND = 0.25;
+const PROP_EXTEND_MIN = 0.06;
+
+function depthSpan(zs: number[]): { near: number; far: number } | null {
+  let near = Infinity;
+  let far = -Infinity;
+  for (const z of zs) {
+    if (z <= 0) continue;
+    near = Math.min(near, z);
+    far = Math.max(far, z);
+  }
+  if (!Number.isFinite(near)) return null;
+  return { near, far };
+}
+
+/**
+ * White-to-black camera range for a depth plate.
+ * The figure sets the range. A prop may widen it slightly so a nearby surface
+ * still meets the body, but a foreground box cannot flatten the figure into one grey.
+ * Returns null when nothing is in front of the camera.
+ */
+export function fitDepthRange(figureZs: number[], propZs: number[]): { near: number; far: number } | null {
+  const fig = depthSpan(figureZs);
+  const prop = depthSpan(propZs);
+  let near: number;
+  let far: number;
+  if (fig && prop) {
+    const span = Math.max(0.05, fig.far - fig.near);
+    const extra = Math.max(PROP_EXTEND_MIN, span * PROP_EXTEND);
+    near = Math.min(fig.near, Math.max(prop.near, fig.near - extra));
+    far = Math.max(fig.far, Math.min(prop.far, fig.far + extra));
+  } else if (fig) {
+    near = fig.near;
+    far = fig.far;
+  } else if (prop) {
+    near = prop.near;
+    far = prop.far;
+  } else {
+    return null;
+  }
+  near = Math.max(0.05, near - DEPTH_PAD);
+  far = Math.max(near + 0.1, far + DEPTH_PAD);
+  return { near, far };
 }
 
 function skinTint(hex: string): Color {

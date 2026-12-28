@@ -4,7 +4,7 @@ Posewright embeds meshes derived from MakeHuman so that the app keeps working of
 
 | File | What it holds | Used by |
 | --- | --- | --- |
-| `src/poser/makehumanParts.data.ts` | Left hand and left foot (the right side is mirrored at runtime) | "Detailed hands" (on by default) and "Detailed feet" (off by default, which also adds the toe joints); the rest of the figure is the tube body |
+| `src/poser/makehumanParts.data.ts` | Left hand and left foot (the right side is mirrored at runtime) | "Detailed hands" and "Detailed feet" (both off by default; feet also add the toe joints); the rest of the figure is the tube body |
 
 ## Source and license
 

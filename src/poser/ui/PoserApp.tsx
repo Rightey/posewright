@@ -482,6 +482,8 @@ function FigurePanel({
 function ReferenceSection({ engine, reference }: { engine: PoserEngine; reference: ReferenceOverlay }) {
   const has = !!reference.src;
   const pct = (n: number) => `${Math.round(n * 100)}%`;
+  const [matching, setMatching] = useState(false);
+  const [matchNote, setMatchNote] = useState<string | null>(null);
   return (
     <div className="flex flex-col gap-2 border-t border-line p-3">
       <div className="flex items-center justify-between gap-2">
@@ -501,7 +503,7 @@ function ReferenceSection({ engine, reference }: { engine: PoserEngine; referenc
         </label>
       </div>
       {!has ? (
-        <p className="text-xs text-muted">Load a photo, or drop one onto the view, to match a pose by eye. It is fitted to the export frame and never appears in exports.</p>
+        <p className="text-xs text-muted">Load a photo, or drop one onto the view. Match pose reads the person and poses the selected figure. The photo is fitted to the export frame and never appears in exports.</p>
       ) : (
         <>
           <p className="truncate text-xs text-muted" title={reference.name}>
@@ -538,11 +540,34 @@ function ReferenceSection({ engine, reference }: { engine: PoserEngine; referenc
             <button type="button" title="Remove the reference photo" className={btn()} onClick={() => engine.clearReference()}>
               Remove
             </button>
+            <button
+              type="button"
+              title="Read the person in this photo and pose the selected figure. The first time downloads a small model. The photo stays in your browser."
+              className={btn()}
+              disabled={matching}
+              onClick={() => {
+                setMatching(true);
+                setMatchNote(null);
+                void engine.matchPoseFromReference().then(
+                  (note) => {
+                    setMatchNote(note);
+                    setMatching(false);
+                  },
+                  () => {
+                    setMatchNote("Could not read a pose from that photo.");
+                    setMatching(false);
+                  },
+                );
+              }}
+            >
+              {matching ? "Matching…" : "Match pose"}
+            </button>
           </div>
           <Slider label="Opacity" title="How strongly the photo shows" min={0} max={1} step={0.01} value={reference.opacity} display={pct(reference.opacity)} onChange={(v) => engine.setReference({ opacity: v })} onDirty={() => {}} />
           <Slider label="Scale" title="Size of the photo. 100% fits it inside the export frame." min={0.1} max={5} step={0.01} value={reference.scale} display={pct(reference.scale)} onChange={(v) => engine.setReference({ scale: v })} onDirty={() => {}} />
           <Slider label="Offset X" title="Move the photo left or right, as a share of the frame width" min={-1} max={1} step={0.005} value={reference.offsetX} display={pct(reference.offsetX)} onChange={(v) => engine.setReference({ offsetX: v })} onDirty={() => {}} />
           <Slider label="Offset Y" title="Move the photo up or down, as a share of the frame height" min={-1} max={1} step={0.005} value={reference.offsetY} display={pct(reference.offsetY)} onChange={(v) => engine.setReference({ offsetY: v })} onDirty={() => {}} />
+          {matchNote && <p className="text-xs text-muted">{matchNote}</p>}
           <p className="text-xs text-muted">
             {reference.inFront
               ? "Drawn over the figures. Lower the opacity to see them through it."
@@ -1124,7 +1149,7 @@ function ExportPanel({
         onChange={(v) => engine.setExport({ wireThickness: v })}
         onDirty={() => {}}
       />
-      <label className="flex min-h-11 items-center gap-2 text-sm" title="Fit depth white-to-black to the figures instead of the camera planes">
+      <label className="flex min-h-11 items-center gap-2 text-sm" title="Fit white-to-black to the figure. A prop can widen the range a little, but a nearby box will not flatten the body.">
         <input type="checkbox" checked={settings.depthAuto} onChange={(e) => engine.setExport({ depthAuto: e.target.checked })} />
         Auto depth range
       </label>

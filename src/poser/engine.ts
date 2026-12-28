@@ -23,7 +23,7 @@ import {
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
-import { createDepthMaterial, FigureView } from "./figure.ts";
+import { createDepthMaterial, fitDepthRange, FigureView } from "./figure.ts";
 import { PropView } from "./prop.ts";
 import { FACE_PRESETS, applyFaceOffset, clampFace, clampFaceOffsets } from "./face.ts";
 import { bodyCoverage, drawOpenPose, openPoseJson, type PersonPose } from "./openpose.ts";
@@ -39,6 +39,8 @@ import {
   type ReferenceOverlay,
   type ReferenceSettings,
 } from "./reference.ts";
+import { poseFromWorldLandmarks } from "./poseMatch.ts";
+import { detectPose } from "./mediapipeRun.ts";
 import { clampParams, headLength } from "./proportions.ts";
 import {
   BODY_PRESETS,
@@ -836,6 +838,56 @@ export class PoserEngine {
     const view = this.views.find((v) => v.data.id === id);
     if (!view) return [];
     return jointNames().filter((name) => view.bones.has(name));
+  }
+
+  /**
+   * Pose the selected figure from the reference photo. MediaPipe runs in the
+   * browser. IK is turned off so the angles stay where the match put them.
+   * Returns a short note for the panel.
+   */
+  async matchPoseFromReference(): Promise<string> {
+    if (!this.reference.src) return "Load a photo first.";
+    const view = this.selected();
+    if (!view) return "Select a figure first.";
+    const image = await this.referenceImage();
+    let landmarks;
+    try {
+      landmarks = await detectPose(image);
+    } catch {
+      return "Could not load the pose model. Check the connection and try again.";
+    }
+    if (!landmarks) return "No person found. Photographs of real people work; drawings and anime usually do not.";
+    const solved = poseFromWorldLandmarks(landmarks.world, view.data.pose, { landmarks: landmarks.image, aspect: landmarks.aspect });
+    if (!solved) return "The shoulders and hips are hidden, so there is nothing to match.";
+    this.pushHistory();
+    view.data.ik = false;
+    for (const [name, euler] of Object.entries(solved)) {
+      if (!euler || !view.bones.has(name)) continue;
+      view.data.pose[name] = euler;
+    }
+    view.updateSkeleton(this.state.jointLimits, null);
+    view.captureTargets();
+    this.touch();
+    const legs = solved["upperLeg.L"] || solved["upperLeg.R"];
+    const arms = solved["upperArm.L"] || solved["upperArm.R"];
+    if (arms && !legs) return `Upper body applied to ${view.data.name}. The legs were not visible, so they were left as they were.`;
+    if (legs && !arms) return `Legs applied to ${view.data.name}. The arms were not visible, so they were left as they were.`;
+    return `Pose applied to ${view.data.name}. It is a starting point, so fix anything that looks wrong.`;
+  }
+
+  private referenceImage(): Promise<HTMLImageElement> {
+    const current = this.refImg;
+    if (current.complete && current.naturalWidth > 0 && current.src === this.reference.src) {
+      return Promise.resolve(current);
+    }
+    const src = this.reference.src;
+    return new Promise((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error("Could not read that photo."));
+      if (src) image.src = src;
+      else reject(new Error("Load a photo first."));
+    });
   }
 
   applyBodyPreset(id: string, presetId: string) {
@@ -1941,18 +1993,17 @@ export class PoserEngine {
     let near = cam.near;
     let far = Math.min(cam.far, 12);
     if (this.state.export.depthAuto) {
-      near = Infinity;
-      far = 0.05;
+      const figureZs: number[] = [];
+      const propZs: number[] = [];
+      const viewZ = () => {
+        this.depthScratch.applyMatrix4(cam.matrixWorldInverse);
+        return -this.depthScratch.z;
+      };
       for (const v of this.views) {
         if (!v.data.visible) continue;
         for (const bone of v.bones.values()) {
           bone.getWorldPosition(this.depthScratch);
-          this.depthScratch.applyMatrix4(cam.matrixWorldInverse);
-          const z = -this.depthScratch.z;
-          if (z > 0) {
-            near = Math.min(near, z);
-            far = Math.max(far, z);
-          }
+          figureZs.push(viewZ());
         }
       }
       const span = new Box3();
@@ -1967,22 +2018,20 @@ export class PoserEngine {
         for (const x of xs) {
           for (const y of ys) {
             for (const z of zs) {
-              this.depthScratch.set(x, y, z).applyMatrix4(cam.matrixWorldInverse);
-              const vz = -this.depthScratch.z;
-              if (vz > 0) {
-                near = Math.min(near, vz);
-                far = Math.max(far, vz);
-              }
+              this.depthScratch.set(x, y, z);
+              propZs.push(viewZ());
             }
           }
         }
       }
-      if (!Number.isFinite(near)) {
+      const fitted = fitDepthRange(figureZs, propZs);
+      if (fitted) {
+        near = fitted.near;
+        far = fitted.far;
+      } else {
         near = 0.2;
         far = 8;
       }
-      near = Math.max(0.05, near * 0.85);
-      far = Math.max(near + 0.3, far * 1.08);
     }
     this.depthMat.uniforms.uNear.value = near;
     this.depthMat.uniforms.uFar.value = far;

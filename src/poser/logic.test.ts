@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { PerspectiveCamera, Raycaster, Vector3 } from "three";
-import { FigureView } from "./figure.ts";
+import { FigureView, fitDepthRange } from "./figure.ts";
 import { FACE_GROUPS, FACE_MIRROR, applyFaceOffset, emptyFaceOffsets, faceLandmarks, faceWeights, posedLandmarks, shapedLandmarks } from "./face.ts";
 import { fabrik, solveElbow } from "./ik.ts";
 import { flattenKeys, openPoseJson, type PersonPose } from "./openpose.ts";
@@ -18,6 +18,7 @@ import { propGeometry } from "./prop.ts";
 import { clampReference, defaultReference, normalizeReference, referenceRect } from "./reference.ts";
 import type { BodyParams } from "./types.ts";
 import { encodeZip } from "./zip.ts";
+import { poseFromWorldLandmarks, type MpLandmark } from "./poseMatch.ts";
 
 const adult: BodyParams = {
   sex: 1,
@@ -499,6 +500,31 @@ describe("serialization", () => {
   });
 });
 
+describe("depth range", () => {
+  it("keeps a foreground box from flattening the figure", () => {
+    const fitted = fitDepthRange([2.0, 2.4], [1.0, 2.2]);
+    assert.ok(fitted);
+    const figureShare = (2.4 - 2.0) / (fitted.far - fitted.near);
+    assert.ok(figureShare > 0.45, String(figureShare));
+    assert.ok(fitted.near > 1.5);
+  });
+
+  it("still includes a prop that is only slightly closer than the figure", () => {
+    const fitted = fitDepthRange([2.2, 2.5], [2.08]);
+    assert.ok(fitted);
+    assert.ok(fitted.near <= 2.08);
+    assert.ok(fitted.far >= 2.5);
+  });
+
+  it("fits a figure on its own, and a prop when there is no figure", () => {
+    const figure = fitDepthRange([2, 2.4], []);
+    const prop = fitDepthRange([], [1, 1.4]);
+    assert.ok(figure && figure.near < 2 && figure.far > 2.4);
+    assert.ok(prop && prop.near < 1 && prop.far > 1.4);
+    assert.equal(fitDepthRange([], []), null);
+  });
+});
+
 describe("files", () => {
   it("encodes an 8-bit RGB png", () => {
     const png = encodePngRGB(8, 8, new Uint8Array(8 * 8 * 3).fill(10));
@@ -759,7 +785,7 @@ describe("makehuman hands and feet", () => {
     assert.deepEqual(partChoice({ bodyModel: "tube", detailedHands: true, detailedFeet: true }), { hands: true, feet: false });
     assert.deepEqual(partChoice({ detailedHands: false, detailedFeet: true }), { hands: false, feet: true });
     const fig = makeFigure(1, "adult-m");
-    assert.equal(fig.detailedHands, true);
+    assert.equal(fig.detailedHands, false);
     assert.equal(fig.detailedFeet, false);
   });
 
@@ -823,4 +849,101 @@ describe("makehuman hands and feet", () => {
     }
   });
 
+});
+
+describe("pose match", () => {
+  const put = (lm: MpLandmark[], index: number, fig: { x: number; y: number; z: number }, visibility = 1) => {
+    lm[index] = { x: fig.x, y: -fig.y, z: -fig.z, visibility };
+  };
+  const standing = () => {
+    const lm: MpLandmark[] = Array.from({ length: 33 }, () => ({ x: 0, y: 0, z: 0, visibility: 0 }));
+    put(lm, 23, { x: 0.1, y: 0, z: 0 });
+    put(lm, 24, { x: -0.1, y: 0, z: 0 });
+    put(lm, 11, { x: 0.2, y: 0.55, z: 0 });
+    put(lm, 12, { x: -0.2, y: 0.55, z: 0 });
+    put(lm, 13, { x: 0.55, y: 0.55, z: 0 });
+    put(lm, 14, { x: -0.55, y: 0.55, z: 0 });
+    put(lm, 15, { x: 0.85, y: 0.55, z: 0 });
+    put(lm, 16, { x: -0.85, y: 0.55, z: 0 });
+    put(lm, 19, { x: 1.02, y: 0.55, z: 0 });
+    put(lm, 17, { x: 1.0, y: 0.52, z: 0 });
+    put(lm, 20, { x: -1.02, y: 0.55, z: 0 });
+    put(lm, 18, { x: -1.0, y: 0.52, z: 0 });
+    put(lm, 25, { x: 0.1, y: -0.45, z: 0 });
+    put(lm, 26, { x: -0.1, y: -0.45, z: 0 });
+    put(lm, 27, { x: 0.1, y: -0.9, z: 0 });
+    put(lm, 28, { x: -0.1, y: -0.9, z: 0 });
+    put(lm, 31, { x: 0.1, y: -0.95, z: 0.16 });
+    put(lm, 32, { x: -0.1, y: -0.95, z: 0.16 });
+    put(lm, 0, { x: 0, y: 0.78, z: 0.08 });
+    put(lm, 7, { x: 0.08, y: 0.72, z: 0 });
+    put(lm, 8, { x: -0.08, y: 0.72, z: 0 });
+    return lm;
+  };
+  const nearZero = (euler: { x: number; y: number; z: number } | undefined, label: string) => {
+    assert.ok(euler, label);
+    for (const axis of ["x", "y", "z"] as const) assert.ok(Math.abs(euler[axis]) < 12, `${label} ${axis} ${euler[axis]}`);
+  };
+
+  it("keeps a T-pose near the rest angles", () => {
+    const pose = poseFromWorldLandmarks(standing());
+    assert.ok(pose);
+    nearZero(pose["upperArm.L"], "upper arm L");
+    nearZero(pose["upperArm.R"], "upper arm R");
+    nearZero(pose["upperLeg.L"], "thigh L");
+    nearZero(pose["lowerLeg.L"], "shin L");
+    nearZero(pose.spine, "spine");
+    assert.equal(pose["index1.L"], undefined);
+  });
+
+  it("lowers a hanging arm and bends a knee forward", () => {
+    const lm = standing();
+    put(lm, 13, { x: 0.22, y: 0.25, z: 0 });
+    put(lm, 15, { x: 0.22, y: -0.05, z: 0 });
+    put(lm, 19, { x: 0.22, y: -0.2, z: 0.04 });
+    put(lm, 17, { x: 0.22, y: -0.18, z: -0.02 });
+    put(lm, 25, { x: 0.1, y: -0.4, z: 0.22 });
+    put(lm, 27, { x: 0.1, y: -0.78, z: -0.02 });
+    const pose = poseFromWorldLandmarks(lm);
+    assert.ok(pose);
+    assert.ok((pose["upperArm.L"]?.z ?? 0) < -60, `arm z ${pose["upperArm.L"]?.z}`);
+    assert.ok((pose["lowerLeg.L"]?.x ?? 0) > 15, `knee x ${pose["lowerLeg.L"]?.x}`);
+  });
+
+  it("reaches the left arm forward and pitches the torso", () => {
+    const lm = standing();
+    put(lm, 13, { x: 0.2, y: 0.42, z: 0.7 });
+    put(lm, 15, { x: 0.2, y: 0.42, z: 1.0 });
+    put(lm, 11, { x: 0.2, y: 0.42, z: 0.28 });
+    put(lm, 12, { x: -0.2, y: 0.42, z: 0.28 });
+    const pose = poseFromWorldLandmarks(lm);
+    assert.ok(pose);
+    assert.ok((pose["upperArm.L"]?.y ?? 0) < -50, `arm y ${pose["upperArm.L"]?.y}`);
+    assert.ok((pose.spine?.x ?? 0) > 8, `spine x ${pose.spine?.x}`);
+  });
+
+  it("leaves a hidden forearm alone and still poses a waist-up photo", () => {
+    const lm = standing();
+    put(lm, 15, { x: 0.85, y: 0.55, z: 0 }, 0);
+    const pose = poseFromWorldLandmarks(lm, { "lowerArm.L": { x: 3, y: 4, z: 5 } });
+    assert.ok(pose);
+    assert.equal(pose["lowerArm.L"], undefined);
+    for (const index of [23, 24, 25, 26, 27, 28]) lm[index].visibility = 0;
+    const upper = poseFromWorldLandmarks(lm);
+    assert.ok(upper);
+    assert.ok(upper["upperArm.R"]);
+    assert.equal(upper["upperLeg.L"], undefined);
+    lm[11].visibility = 0;
+    lm[12].visibility = 0;
+    assert.equal(poseFromWorldLandmarks(lm), null);
+  });
+
+  it("bends the left elbow toward the front of the arm", () => {
+    const lm = standing();
+    put(lm, 13, { x: 0.45, y: 0.5, z: 0.28 });
+    put(lm, 15, { x: 0.75, y: 0.5, z: 0 });
+    const pose = poseFromWorldLandmarks(lm);
+    assert.ok(pose);
+    assert.ok((pose["lowerArm.L"]?.y ?? 0) < -20, `elbow y ${pose["lowerArm.L"]?.y}`);
+  });
 });
