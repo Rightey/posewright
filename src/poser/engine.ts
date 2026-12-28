@@ -857,7 +857,25 @@ export class PoserEngine {
       return "Could not load the pose model. Check the connection and try again.";
     }
     if (!landmarks) return "No person found. Photographs of real people work; drawings and anime usually do not.";
-    const solved = poseFromWorldLandmarks(landmarks.world, view.data.pose, { landmarks: landmarks.image, aspect: landmarks.aspect });
+    this.camera.updateMatrixWorld();
+    const camRight = new Vector3();
+    const camUp = new Vector3();
+    const camBack = new Vector3();
+    this.camera.matrixWorld.extractBasis(camRight, camUp, camBack);
+    const solved = poseFromWorldLandmarks(landmarks.world, view.data.pose, {
+      landmarks: landmarks.image,
+      aspect: landmarks.aspect,
+      flipX: this.reference.flipX === true,
+      camera: {
+        fov: this.camera.fov,
+        right: { x: camRight.x, y: camRight.y, z: camRight.z },
+        up: { x: camUp.x, y: camUp.y, z: camUp.z },
+        // The camera looks down its own -Z, so the look direction is the negated basis Z.
+        forward: { x: -camBack.x, y: -camBack.y, z: -camBack.z },
+      },
+      figureRotation: view.data.rotation ?? { x: 0, y: view.data.rotationY ?? 0, z: 0 },
+      segments: view.segments,
+    });
     if (!solved) return "The shoulders and hips are hidden, so there is nothing to match.";
     this.pushHistory();
     view.data.ik = false;

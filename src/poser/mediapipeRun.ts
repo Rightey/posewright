@@ -2,58 +2,137 @@
  * Runs MediaPipe's pose model on one still photo, in the browser.
  * The pose model and its runtime are fetched the first time this is called,
  * not bundled into the page. The photo itself never leaves the browser.
+ *
+ * pose_landmarker_full is the fast default. When it finds no person, the photo
+ * is tried again on a padded copy (tight crops often fail because the person
+ * fills the frame), and if that also fails the larger pose_landmarker_heavy
+ * model is loaded and tried on the raw and padded photo.
  */
 
 import type { MpLandmark } from "./poseMatch.ts";
 
-const MODEL_URL =
-  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+const MODEL_BASE = "https://storage.googleapis.com/mediapipe-models/pose_landmarker";
+const MODEL_URL = `${MODEL_BASE}/pose_landmarker_full/float16/1/pose_landmarker_full.task`;
+const HEAVY_MODEL_URL = `${MODEL_BASE}/pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task`;
+
+/** Padding on each side, as a share of the image width and height. */
+export const RETRY_PADDING = 0.5;
 
 type PoseImage = HTMLImageElement | HTMLCanvasElement;
+type RawResult = { worldLandmarks?: MpLandmark[][]; landmarks?: MpLandmark[][] };
+type Detect = (image: PoseImage) => RawResult;
 
 export type PoseDetection = { world: MpLandmark[]; image: MpLandmark[]; aspect: number };
 
-let loading: Promise<(image: PoseImage) => { worldLandmarks: MpLandmark[][]; landmarks: MpLandmark[][] }> | null = null;
+let loading: Promise<Detect> | null = null;
+let loadingHeavy: Promise<Detect> | null = null;
 
-async function createLandmarker() {
+async function createLandmarker(modelAssetPath: string): Promise<Detect> {
   const vision = await import("@mediapipe/tasks-vision");
   const fileset = await vision.FilesetResolver.forVisionTasks();
   const options = (delegate: "GPU" | "CPU") => ({
-    baseOptions: { modelAssetPath: MODEL_URL, delegate },
+    baseOptions: { modelAssetPath, delegate },
     runningMode: "IMAGE" as const,
     numPoses: 1,
     minPoseDetectionConfidence: 0.25,
     minPosePresenceConfidence: 0.25,
     minTrackingConfidence: 0.25,
   });
+  let landmarker;
   try {
-    return await vision.PoseLandmarker.createFromOptions(fileset, options("GPU"));
+    landmarker = await vision.PoseLandmarker.createFromOptions(fileset, options("GPU"));
   } catch {
-    return vision.PoseLandmarker.createFromOptions(fileset, options("CPU"));
+    landmarker = await vision.PoseLandmarker.createFromOptions(fileset, options("CPU"));
+  }
+  return (source: PoseImage) => landmarker.detect(source);
+}
+
+function imageSize(image: PoseImage): { width: number; height: number } {
+  const width = "naturalWidth" in image ? image.naturalWidth : image.width;
+  const height = "naturalHeight" in image ? image.naturalHeight : image.height;
+  return { width, height };
+}
+
+function found(result: RawResult | null): boolean {
+  const world = result?.worldLandmarks?.[0];
+  const flat = result?.landmarks?.[0];
+  return !!world && world.length >= 33 && !!flat && flat.length >= 33;
+}
+
+function run(detect: Detect, image: PoseImage): RawResult | null {
+  try {
+    return detect(image);
+  } catch {
+    return null;
   }
 }
 
+/** Draw the photo centred on a larger canvas with a neutral border around it. */
+function paddedCanvas(image: PoseImage, pad: number): { canvas: HTMLCanvasElement; padX: number; padY: number } | null {
+  if (typeof document === "undefined") return null;
+  const { width, height } = imageSize(image);
+  if (!(width > 0 && height > 0)) return null;
+  const padX = Math.round(width * pad);
+  const padY = Math.round(height * pad);
+  const canvas = document.createElement("canvas");
+  canvas.width = width + padX * 2;
+  canvas.height = height + padY * 2;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.fillStyle = "#808080";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(image, padX, padY, width, height);
+  return { canvas, padX: padX / width, padY: padY / height };
+}
+
+/**
+ * Map normalised landmarks from the padded canvas back to the original image.
+ * The padding is the same share on every side, so the padded canvas keeps the
+ * image aspect and x and y map the same way. Joints guessed outside the photo
+ * can land outside 0..1, just as they can on the raw photo.
+ */
+export function unpadLandmarks(points: readonly MpLandmark[], padX: number, padY = padX): MpLandmark[] {
+  return points.map((p) => ({ ...p, x: p.x * (1 + 2 * padX) - padX, y: p.y * (1 + 2 * padY) - padY }));
+}
+
+function paddedAttempt(detect: Detect, image: PoseImage): RawResult | null {
+  const padded = paddedCanvas(image, RETRY_PADDING);
+  if (!padded) return null;
+  const result = run(detect, padded.canvas);
+  if (!found(result) || !result) return null;
+  return {
+    worldLandmarks: result.worldLandmarks,
+    landmarks: [unpadLandmarks(result.landmarks![0], padded.padX, padded.padY)],
+  };
+}
+
 export async function detectPose(image: PoseImage): Promise<PoseDetection | null> {
-  if (!loading) {
-    loading = createLandmarker().then((landmarker) => (source: PoseImage) => landmarker.detect(source));
-  }
-  let detect: (image: PoseImage) => { worldLandmarks: MpLandmark[][]; landmarks: MpLandmark[][] };
+  if (!loading) loading = createLandmarker(MODEL_URL);
+  let detect: Detect;
   try {
     detect = await loading;
   } catch (err) {
     loading = null;
     throw err instanceof Error ? err : new Error("Could not load the pose model.");
   }
-  let result: { worldLandmarks?: MpLandmark[][]; landmarks?: MpLandmark[][] };
-  try {
-    result = detect(image);
-  } catch (err) {
-    loading = null;
-    throw err instanceof Error ? err : new Error("Could not read a pose from that photo.");
+
+  let result = run(detect, image);
+  if (!found(result)) result = paddedAttempt(detect, image);
+  if (!found(result)) {
+    // Last resort: the heavy model, loaded only now and kept for later photos.
+    try {
+      if (!loadingHeavy) loadingHeavy = createLandmarker(HEAVY_MODEL_URL);
+      const heavy = await loadingHeavy;
+      result = run(heavy, image);
+      if (!found(result)) result = paddedAttempt(heavy, image);
+    } catch {
+      loadingHeavy = null;
+    }
   }
-  const world = result.worldLandmarks?.[0];
-  const flat = result.landmarks?.[0];
-  if (!world || world.length < 33 || !flat || flat.length < 33) return null;
+  if (!found(result) || !result) return null;
+
+  const world = result.worldLandmarks![0];
+  const flat = result.landmarks![0];
   const withScore = (point: MpLandmark, index: number): MpLandmark => ({
     x: point.x,
     y: point.y,
@@ -61,8 +140,7 @@ export async function detectPose(image: PoseImage): Promise<PoseDetection | null
     visibility: flat[index]?.visibility ?? point.visibility,
     presence: flat[index]?.presence ?? point.presence,
   });
-  const width = "naturalWidth" in image ? image.naturalWidth : image.width;
-  const height = "naturalHeight" in image ? image.naturalHeight : image.height;
+  const { width, height } = imageSize(image);
   return {
     world: world.map(withScore),
     image: flat.map(withScore),

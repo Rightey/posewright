@@ -19,6 +19,9 @@ import { clampReference, defaultReference, normalizeReference, referenceRect } f
 import type { BodyParams } from "./types.ts";
 import { encodeZip } from "./zip.ts";
 import { poseFromWorldLandmarks, type MpLandmark } from "./poseMatch.ts";
+import { posedJoints, mpFromFigure, imageFromFigure, TEST_BODY, type Fig } from "./poseMatchFixture.ts";
+import { unpadLandmarks } from "./mediapipeRun.ts";
+import type { Pose } from "./pose.ts";
 
 const adult: BodyParams = {
   sex: 1,
@@ -945,5 +948,275 @@ describe("pose match", () => {
     const pose = poseFromWorldLandmarks(lm);
     assert.ok(pose);
     assert.ok((pose["lowerArm.L"]?.y ?? 0) < -20, `elbow y ${pose["lowerArm.L"]?.y}`);
+  });
+});
+
+describe("pose match improvements", () => {
+  const IDX: Record<number, string> = {
+    11: "upperArm.L", 13: "lowerArm.L", 15: "hand.L",
+    12: "upperArm.R", 14: "lowerArm.R", 16: "hand.R",
+    23: "upperLeg.L", 25: "lowerLeg.L", 27: "foot.L",
+    24: "upperLeg.R", 26: "lowerLeg.R", 28: "foot.R",
+    31: "foot.L.tail", 32: "foot.R.tail",
+  };
+  const BODY_KEYS = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+
+  /** MediaPipe-style points of a posed figure, with simple head landmarks. */
+  const figurePoints = (pose: Pose): Record<number, Fig> => {
+    const j = posedJoints(pose);
+    const out: Record<number, Fig> = {};
+    for (const [k, name] of Object.entries(IDX)) {
+      const p = j[name];
+      out[Number(k)] = { x: p.x, y: p.y, z: p.z };
+    }
+    const mid = j["upperArm.L"].clone().add(j["upperArm.R"]).multiplyScalar(0.5);
+    out[7] = { x: mid.x + 0.075, y: mid.y + 0.2, z: mid.z };
+    out[8] = { x: mid.x - 0.075, y: mid.y + 0.2, z: mid.z };
+    out[0] = { x: mid.x, y: mid.y + 0.19, z: mid.z + 0.1 };
+    out[2] = { x: mid.x + 0.03, y: mid.y + 0.22, z: mid.z + 0.08 };
+    out[5] = { x: mid.x - 0.03, y: mid.y + 0.22, z: mid.z + 0.08 };
+    for (const [side, , pinky, index] of [["L", 15, 17, 19], ["R", 16, 18, 20]] as const) {
+      const w = j["hand." + side];
+      const d = j["hand." + side + ".tail"].clone().sub(w);
+      out[index] = { x: w.x + d.x * 1.6, y: w.y + d.y * 1.6, z: w.z + d.z * 1.6 };
+      out[pinky] = { x: w.x + d.x * 1.5, y: w.y + d.y * 1.5, z: w.z + d.z * 1.5 };
+    }
+    return out;
+  };
+
+  const solvedPoints = (solved: Partial<Pose>, previous: Pose = {}) => figurePoints({ ...previous, ...solved } as Pose);
+
+  /** Mean distance in the picture plane (figure x, y) between two sets of joints, metres. */
+  const planeError = (a: Record<number, Fig>, b: Record<number, Fig>, keys = BODY_KEYS) => {
+    let sum = 0;
+    for (const k of keys) sum += Math.hypot(a[k].x - b[k].x, a[k].y - b[k].y);
+    return sum / keys.length;
+  };
+
+  const perspectiveCamera = (aspect: number) => {
+    const cam = new PerspectiveCamera(40, aspect, 0.05, 80);
+    cam.position.set(0.3, 1.3, 4.2);
+    cam.lookAt(0, 1.0, 0);
+    cam.updateMatrixWorld(true);
+    return cam;
+  };
+  const perspectiveImage = (pts: Record<number, Fig>, cam: PerspectiveCamera): MpLandmark[] => {
+    const lm: MpLandmark[] = Array.from({ length: 33 }, () => ({ x: 0.5, y: 0.5, z: 0, visibility: 0 }));
+    for (const [k, p] of Object.entries(pts)) {
+      const v = new Vector3(p.x, p.y, p.z).project(cam);
+      lm[Number(k)] = { x: (v.x + 1) / 2, y: (1 - v.y) / 2, z: v.z, visibility: 1 };
+    }
+    return lm;
+  };
+  const cameraOptions = (cam: PerspectiveCamera) => {
+    const right = new Vector3();
+    const up = new Vector3();
+    const back = new Vector3();
+    cam.matrixWorld.extractBasis(right, up, back);
+    return {
+      fov: cam.fov,
+      right: { x: right.x, y: right.y, z: right.z },
+      up: { x: up.x, y: up.y, z: up.z },
+      forward: { x: -back.x, y: -back.y, z: -back.z },
+    };
+  };
+
+  const bentElbow: Pose = {
+    "upperArm.L": { x: 0, y: 0, z: -70 }, "lowerArm.L": { x: 0, y: -80, z: 0 },
+    "upperArm.R": { x: 0, y: 0, z: 70 }, "lowerArm.R": { x: 0, y: 80, z: 0 },
+  };
+  const asym: Pose = {
+    "upperArm.L": { x: 0, y: -60, z: -20 }, "lowerArm.L": { x: 0, y: -50, z: 0 },
+    "upperArm.R": { x: 0, y: 0, z: 80 },
+  };
+
+  it("matches synthetic perspective projections of known poses", () => {
+    const aspect = 0.75;
+    const cam = perspectiveCamera(aspect);
+    const poses: Record<string, Pose> = {
+      rest: {},
+      bentElbow,
+      asym,
+      reach: { "upperArm.L": { x: 0, y: -85, z: 0 }, "upperArm.R": { x: 0, y: 85, z: 0 } },
+      knee: { "upperLeg.L": { x: -40, y: 0, z: 0 }, "lowerLeg.L": { x: 70, y: 0, z: 0 } },
+      wave: {
+        "upperArm.L": { x: 0, y: 0, z: 60 }, "lowerArm.L": { x: 0, y: -90, z: 0 },
+        "upperLeg.R": { x: -30, y: 0, z: 0 }, "lowerLeg.R": { x: 50, y: 0, z: 0 },
+      },
+      turn: { hips: { x: 0, y: 45, z: 0 }, "upperArm.R": { x: 0, y: 0, z: 60 } },
+    };
+    for (const [name, truth] of Object.entries(poses)) {
+      const pts = figurePoints(truth);
+      const image = perspectiveImage(pts, cam);
+      const solved = poseFromWorldLandmarks(mpFromFigure(pts), {}, {
+        landmarks: image,
+        aspect,
+        camera: cameraOptions(cam),
+        segments: layoutFigure(TEST_BODY, true),
+      });
+      assert.ok(solved, name);
+      const projected = perspectiveImage(solvedPoints(solved), cam);
+      let sum = 0;
+      for (const k of BODY_KEYS) sum += Math.hypot(projected[k].x - image[k].x, projected[k].y - image[k].y);
+      const err = sum / BODY_KEYS.length;
+      assert.ok(err < 0.02, `${name} mean projected error ${err.toFixed(4)}`);
+    }
+  });
+
+  it("keeps a forward-reaching arm forward when world z has the wrong sign", () => {
+    const truth: Pose = { "upperArm.L": { x: 0, y: -85, z: 0 }, "upperArm.R": { x: 0, y: 85, z: 0 } };
+    const pts = figurePoints(truth);
+    const world = mpFromFigure(pts);
+    for (const i of [13, 15, 14, 16]) world[i] = { ...world[i], z: -world[i].z };
+    const solved = poseFromWorldLandmarks(world, {}, { landmarks: imageFromFigure(pts), aspect: 1 });
+    assert.ok(solved);
+    const got = solvedPoints(solved);
+    for (const k of [13, 15, 14, 16]) assert.ok(got[k].z > 0.2, `joint ${k} z ${got[k].z}`);
+    assert.ok(planeError(got, pts) < 0.03, `plane error ${planeError(got, pts)}`);
+  });
+
+  it("does not snap the upper arm across the chest for a slight backward elbow bend", () => {
+    for (const back of [5, 10, 15]) {
+      const truth: Pose = { "upperArm.L": { x: 0, y: 0, z: -60 }, "lowerArm.L": { x: 0, y: back, z: 0 } };
+      const pts = figurePoints(truth);
+      const solved = poseFromWorldLandmarks(mpFromFigure(pts), {}, { landmarks: imageFromFigure(pts), aspect: 1 });
+      assert.ok(solved, `back ${back}`);
+      const upper = solved["upperArm.L"];
+      assert.ok(upper, `upper arm back ${back}`);
+      assert.ok(Math.abs(upper.x) < 90, `back ${back} upperArm x ${upper.x}`);
+      assert.ok(Math.abs(upper.y) < 90, `back ${back} upperArm y ${upper.y}`);
+      const got = solvedPoints(solved);
+      // The wrist stays on the figure's left side, not swung across the chest.
+      assert.ok(got[15].x > 0.2, `back ${back} wrist x ${got[15].x}`);
+    }
+  });
+
+  it("turns the hips for a 45 degree torso turn and a back view", () => {
+    const turned = figurePoints({ hips: { x: 0, y: 45, z: 0 } });
+    const t = poseFromWorldLandmarks(mpFromFigure(turned), {}, { landmarks: imageFromFigure(turned), aspect: 1 });
+    assert.ok(t);
+    assert.ok(Math.abs((t.hips?.y ?? 0) - 45) < 8, `turn hips y ${t.hips?.y}`);
+
+    const back = figurePoints({ hips: { x: 0, y: 180, z: 0 } });
+    const b = poseFromWorldLandmarks(mpFromFigure(back), {}, { landmarks: imageFromFigure(back), aspect: 1 });
+    assert.ok(b);
+    assert.ok(Math.abs(Math.abs(b.hips?.y ?? 0) - 180) < 8, `back hips y ${b.hips?.y}`);
+  });
+
+  it("replaces a non-zero previous hips rotation", () => {
+    const pts = figurePoints({});
+    const previous: Pose = { hips: { x: 0, y: 40, z: 0 } };
+    const solved = poseFromWorldLandmarks(mpFromFigure(pts), previous, { landmarks: imageFromFigure(pts), aspect: 1 });
+    assert.ok(solved);
+    assert.ok(solved.hips, "hips written");
+    assert.ok(Math.abs(solved.hips.y) < 5, `hips y ${solved.hips.y}`);
+  });
+
+  it("mirrors a flipped overlay without turning the figure around", () => {
+    const pts = figurePoints(asym);
+    const world = mpFromFigure(pts);
+    const image = imageFromFigure(pts);
+    const plain = poseFromWorldLandmarks(world, {}, { landmarks: image, aspect: 1 });
+    const flipped = poseFromWorldLandmarks(world, {}, { landmarks: image, aspect: 1, flipX: true });
+    assert.ok(plain && flipped);
+    assert.ok(Math.abs(flipped.hips?.y ?? 0) < 10, `flipped hips y ${flipped.hips?.y}`);
+    const a = solvedPoints(plain);
+    const f = solvedPoints(flipped);
+    // The flipped result is the plain result mirrored in x with left and right swapped.
+    const swap: Record<number, number> = { 11: 12, 12: 11, 13: 14, 14: 13, 15: 16, 16: 15, 23: 24, 24: 23, 25: 26, 26: 25, 27: 28, 28: 27 };
+    let sum = 0;
+    for (const k of BODY_KEYS) {
+      const m = swap[k];
+      sum += Math.hypot(f[k].x + a[m].x, f[k].y - a[m].y);
+    }
+    const err = sum / BODY_KEYS.length;
+    assert.ok(err < 0.02, `mirror error ${err.toFixed(4)}`);
+  });
+
+  it("leaves the legs alone in a waist-up photo", () => {
+    const pts = figurePoints({ "upperArm.L": { x: 0, y: 0, z: -40 } });
+    const image = imageFromFigure(pts, 1, 0.9);
+    for (const i of [25, 26, 27, 28, 29, 30, 31, 32]) {
+      image[i] = { ...image[i], y: 1.15, visibility: 0.1 };
+    }
+    const previous: Pose = { "upperLeg.L": { x: -20, y: 0, z: 0 }, "lowerLeg.R": { x: 30, y: 0, z: 0 } };
+    const solved = poseFromWorldLandmarks(mpFromFigure(pts), previous, { landmarks: image, aspect: 1 });
+    assert.ok(solved);
+    assert.ok(solved["upperArm.L"]);
+    for (const name of ["upperLeg.L", "lowerLeg.L", "foot.L", "upperLeg.R", "lowerLeg.R", "foot.R"]) {
+      assert.equal(solved[name], undefined, name);
+    }
+  });
+
+  it("never writes fingers or toes", () => {
+    const pts = figurePoints(bentElbow);
+    const previous: Pose = { "index1.L": { x: 10, y: 0, z: 0 }, "thumb1.R": { x: 5, y: 5, z: 0 } };
+    const solved = poseFromWorldLandmarks(mpFromFigure(pts), previous, { landmarks: imageFromFigure(pts), aspect: 1 });
+    assert.ok(solved);
+    for (const name of Object.keys(solved)) {
+      assert.ok(!/^(thumb|index|middle|ring|pinky|hallux|second|third|fourth|fifth)/.test(name), name);
+    }
+  });
+
+  it("matches a real-photo-like landmark set", () => {
+    // A person standing at a slight angle, left forearm raised, right arm down,
+    // right knee bent: projected with a portrait camera, then given the kind of
+    // imperfect visibility scores and noisy world depth MediaPipe returns.
+    const truth: Pose = {
+      hips: { x: 0, y: 15, z: 0 },
+      "upperArm.L": { x: 0, y: 0, z: -35 }, "lowerArm.L": { x: 0, y: -100, z: 0 },
+      "upperArm.R": { x: 0, y: 0, z: 75 },
+      "upperLeg.R": { x: -25, y: 0, z: 0 }, "lowerLeg.R": { x: 45, y: 0, z: 0 },
+    };
+    const aspect = 0.75;
+    const cam = perspectiveCamera(aspect);
+    const pts = figurePoints(truth);
+    const image = perspectiveImage(pts, cam);
+    const jitter = [0.004, -0.003, 0.002, -0.005, 0.003, -0.002, 0.005, -0.004];
+    image.forEach((p, i) => {
+      if ((p.visibility ?? 0) === 0) return;
+      p.x += jitter[i % jitter.length];
+      p.y += jitter[(i + 3) % jitter.length];
+      p.visibility = 0.72 + 0.25 * ((i % 5) / 4);
+    });
+    const world = mpFromFigure(pts);
+    // World depth is unreliable: squash it and flip the sign on the left arm.
+    world.forEach((p, i) => {
+      p.z *= 0.6;
+      p.visibility = image[i].visibility;
+    });
+    for (const i of [13, 15]) world[i].z = -world[i].z;
+
+    const solved = poseFromWorldLandmarks(world, {}, {
+      landmarks: image,
+      aspect,
+      camera: cameraOptions(cam),
+      segments: layoutFigure(TEST_BODY, true),
+    });
+    assert.ok(solved);
+    for (const name of Object.keys(solved)) {
+      const e = solved[name]!;
+      assert.ok(Number.isFinite(e.x) && Number.isFinite(e.y) && Number.isFinite(e.z), name);
+      assert.ok(!/^(thumb|index|middle|ring|pinky|hallux|second|third|fourth|fifth)/.test(name), name);
+    }
+    assert.ok(Math.abs((solved.hips?.y ?? 0) - 15) < 35, `hips y ${solved.hips?.y}`);
+    const projected = perspectiveImage(solvedPoints(solved), cam);
+    let sum = 0;
+    for (const k of BODY_KEYS) sum += Math.hypot(projected[k].x - image[k].x, projected[k].y - image[k].y);
+    const err = sum / BODY_KEYS.length;
+    assert.ok(err < 0.03, `real-photo-like projected error ${err.toFixed(4)}`);
+    // The raised left forearm stays in front of the body, not flipped behind.
+    const got = solvedPoints(solved);
+    assert.ok(got[15].z > got[13].z - 0.05, `left wrist z ${got[15].z} elbow z ${got[13].z}`);
+  });
+
+  it("maps padded detections back into the original image", () => {
+    const pad = 0.5;
+    const mapped = unpadLandmarks([{ x: 0.25, y: 0.75, z: 0.1, visibility: 0.8 }], pad);
+    assert.ok(Math.abs(mapped[0].x - 0) < 1e-9, `x ${mapped[0].x}`);
+    assert.ok(Math.abs(mapped[0].y - 1) < 1e-9, `y ${mapped[0].y}`);
+    const centre = unpadLandmarks([{ x: 0.5, y: 0.5, z: 0 }], pad);
+    assert.ok(Math.abs(centre[0].x - 0.5) < 1e-9 && Math.abs(centre[0].y - 0.5) < 1e-9);
+    assert.equal(mapped[0].visibility, 0.8);
   });
 });
