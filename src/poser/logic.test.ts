@@ -193,6 +193,8 @@ describe("realistic default proportions", () => {
       [typical(0, 25), 0.505, 0.53, 0.49],
       [typical(1, 25), 0.505, 0.53, 0.49],
       [preset("adult-f"), 0.505, 0.53, 0.49],
+      [preset("thin-f"), 0.505, 0.53, 0.49],
+      [preset("average-m"), 0.505, 0.53, 0.49],
     ];
     for (const [params, hipLo, hipHi, crotchHi] of cases) {
       const segs = layoutFigure(params);

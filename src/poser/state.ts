@@ -14,6 +14,16 @@ export const BODY_PRESETS: { id: string; name: string; params: BodyParams }[] = 
     params: { sex: 0.05, age: 30, heightCm: 163, mass: 0.42, muscle: 0.28, shoulder: 1, hip: 1.02, torso: 1, leg: 1 },
   },
   {
+    id: "thin-f",
+    name: "Thin woman",
+    params: { sex: 0.05, age: 25, heightCm: 168, mass: 0.15, muscle: 0.2, shoulder: 0.95, hip: 0.98, torso: 1, leg: 1.01 },
+  },
+  {
+    id: "average-m",
+    name: "Average man",
+    params: { sex: 1, age: 32, heightCm: 176, mass: 0.45, muscle: 0.45, shoulder: 1.04, hip: 0.98, torso: 1, leg: 1 },
+  },
+  {
     id: "adult-m",
     name: "Adult male muscular",
     params: { sex: 1, age: 28, heightCm: 181, mass: 0.55, muscle: 0.88, shoulder: 1.12, hip: 0.96, torso: 1.02, leg: 1 },
