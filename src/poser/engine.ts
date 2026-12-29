@@ -858,6 +858,7 @@ export class PoserEngine {
       return poseLoadMessage(err);
     }
     if (!landmarks) return "No person found. Photographs of real people work; drawings and anime usually do not.";
+    console.info(`Posewright: pose from the ${landmarks.source}`, landmarks.quality);
     this.camera.updateMatrixWorld();
     const camRight = new Vector3();
     const camUp = new Vector3();
@@ -889,6 +890,9 @@ export class PoserEngine {
     this.touch();
     const legs = solved["upperLeg.L"] || solved["upperLeg.R"];
     const arms = solved["upperArm.L"] || solved["upperArm.R"];
+    if (!landmarks.quality.plausible) {
+      return `Pose applied to ${view.data.name}, but the person was hard to find in this photo (it looked ${landmarks.quality.issues.join(" and ") || "unclear"}), so check it closely.`;
+    }
     if (arms && !legs) return `Upper body applied to ${view.data.name}. The legs were not visible, so they were left as they were.`;
     if (legs && !arms) return `Legs applied to ${view.data.name}. The arms were not visible, so they were left as they were.`;
     return `Pose applied to ${view.data.name}. It is a starting point, so fix anything that looks wrong.`;

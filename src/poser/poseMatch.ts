@@ -77,6 +77,14 @@ const L_FOOT = 31;
 const R_FOOT = 32;
 
 const SEEN = 0.35;
+/**
+ * Knees and ankles need more than that. Legs hidden behind a counter or a desk
+ * get guessed knees and ankles, often with middling scores; posing from those
+ * bends the legs into a crouch or a kneel. A leg below this is left alone.
+ */
+const LEG_SEEN = 0.5;
+/** Most a torso may lean toward or away from the camera on foreshortening alone, degrees. */
+const MAX_FORESHORTENED_LEAN = 35;
 /** Projected / expected bone length below which foreshortening starts to set depth, and where it fully does. */
 const FORE_START = 0.75;
 const FORE_FULL = 0.45;
@@ -122,6 +130,12 @@ const LEFT = new Vector3(1, 0, 0);
 const RIGHT = new Vector3(-1, 0, 0);
 const FORWARD = new Vector3(0, 0, 1);
 const FOOT_REST = new Vector3(0, -0.25, 1).normalize();
+
+function seenAt(landmarks: readonly MpLandmark[] | undefined, index: number, min: number): boolean {
+  const p = landmarks?.[index];
+  if (!p) return false;
+  return (p.visibility ?? 1) >= min && (p.presence ?? 1) >= min;
+}
 
 function seen(landmarks: readonly MpLandmark[] | undefined, index: number): boolean {
   const p = landmarks?.[index];
@@ -408,7 +422,15 @@ export function poseFromWorldLandmarks(
     const shLat = lateral(L_SHOULDER, R_SHOULDER, wlen(w3[L_SHOULDER], w3[R_SHOULDER]), L_SHOULDER, R_SHOULDER);
     const hipLat = lateral(L_HIP, R_HIP, wlen(w3[L_HIP], w3[R_HIP]), L_HIP, R_HIP);
     const up = new Vector3(shMid.x - hipMid.x, shMid.y - hipMid.y, 0);
-    const tdz = depthSeg(Math.hypot(up.x, up.y), whipMid, wshMid);
+    const upPlanar = Math.hypot(up.x, up.y);
+    let tdz = depthSeg(upPlanar, whipMid, wshMid);
+    // A short torso in the photo reads as a lean toward or away from the camera.
+    // But a wide-angle lens, a hip guessed too high or a crop also shorten it,
+    // so foreshortening alone may lean the torso only so far. A bigger lean
+    // needs MediaPipe's own depth to agree.
+    const worldLean = Math.abs(wshMid.z - whipMid.z) * scale;
+    const leanCap = Math.max(worldLean, upPlanar * Math.tan(MAX_FORESHORTENED_LEAN * RAD));
+    if (tdz > leanCap) tdz = leanCap;
     const hintUp = (w3[L_SHOULDER].z + w3[R_SHOULDER].z) / 2 - (w3[L_HIP].z + w3[R_HIP].z) / 2;
     up.z = tdz * (hintUp < -0.04 ? -1 : 1);
     if (up.lengthSq() < 1e-10) up.copy(UP);
@@ -828,7 +850,13 @@ export function poseFromWorldLandmarks(
     const p = img[i];
     return p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1;
   };
-  const legSeen = (knee: number, ankle: number) => vis(knee) && vis(ankle) && inFrame(knee) && inFrame(ankle);
+  const legVis = (i: number) => (img ? seenAt(img, i, LEG_SEEN) || seenAt(landmarks, i, LEG_SEEN) : seenAt(landmarks, i, LEG_SEEN));
+  // The foot has to show too. When the feet are hidden (behind a counter, or
+  // below the photo) MediaPipe still places the knees and ankles, squeezed into
+  // the visible part with fair scores, and posing from them kneels the figure.
+  const footSeen = (heel: number, foot: number) => (legVis(heel) && inFrame(heel)) || (legVis(foot) && inFrame(foot));
+  const legSeen = (knee: number, ankle: number, heel: number, foot: number) =>
+    legVis(knee) && legVis(ankle) && inFrame(knee) && inFrame(ankle) && footSeen(heel, foot);
   // MediaPipe puts its hip points on the outside of the hips, well wider than
   // the hip joints the figure's thighs turn about. Measuring the thighs from
   // those points loses most of a wide stance (the feet end up close together),
@@ -843,7 +871,7 @@ export function poseFromWorldLandmarks(
       const knee = side === "L" ? L_KNEE : R_KNEE;
       const ankle = side === "L" ? L_ANKLE : R_ANKLE;
       const foot = side === "L" ? L_FOOT : R_FOOT;
-      if (!legSeen(knee, ankle)) continue;
+      if (!legSeen(knee, ankle, side === "L" ? L_HEEL : R_HEEL, foot)) continue;
       solveLimb({
         side,
         root: side === "L" ? L_HIP : R_HIP,

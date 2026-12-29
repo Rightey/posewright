@@ -19,7 +19,8 @@ import { clampReference, defaultReference, normalizeReference, referenceRect } f
 import type { BodyParams } from "./types.ts";
 import { encodeZip } from "./zip.ts";
 import { poseFromWorldLandmarks, type MpLandmark } from "./poseMatch.ts";
-import { posedJoints, mpFromFigure, imageFromFigure, TEST_BODY, WIDE_STANCE_ASPECT, WIDE_STANCE_IMAGE, WIDE_STANCE_WORLD, type Fig } from "./poseMatchFixture.ts";
+import { posedJoints, mpFromFigure, imageFromFigure, TEST_BODY, WIDE_STANCE_ASPECT, WIDE_STANCE_IMAGE, WIDE_STANCE_WORLD, PUNCH_ASPECT, PUNCH_IMAGE, PUNCH_WORLD, PUNCH_FIST_IMAGE, type Fig } from "./poseMatchFixture.ts";
+import { detectionQuality, isConfident, pickDetection, uncropLandmarks } from "./poseQuality.ts";
 import { PoseModelError, poseLoadMessage, unpadLandmarks } from "./mediapipeRun.ts";
 import type { Pose } from "./pose.ts";
 
@@ -1283,6 +1284,109 @@ describe("pose match improvements", () => {
     // Arms still match: right hand hangs at her side, left elbow sticks out.
     assert.ok(got[16].y < got[24].y && got[16].x < got[12].x + 0.05, "right hand hangs at her side");
     assert.ok(got[13].x > got[11].x, "left elbow out to the side");
+  });
+
+  it("picks the person over a skeleton fitted to a foreground fist (real MediaPipe landmarks)", () => {
+    const fist = detectionQuality(PUNCH_FIST_IMAGE, PUNCH_ASPECT);
+    assert.equal(fist.plausible, false);
+    assert.ok(fist.issues.includes("upside down"), fist.issues.join(","));
+    const person = detectionQuality(PUNCH_IMAGE, PUNCH_ASPECT);
+    assert.ok(person.plausible, person.issues.join(","));
+    assert.ok(person.tilt < 35, `tilt ${person.tilt}`);
+    assert.equal(pickDetection([fist, null, person]), 2);
+    // The standing photo is good enough on its own, so no extra tries are needed.
+    assert.ok(isConfident(detectionQuality(WIDE_STANCE_IMAGE, WIDE_STANCE_ASPECT)));
+  });
+
+  it("keeps a punching man upright with hidden legs (real MediaPipe landmarks)", () => {
+    const kneeling: Pose = { "upperLeg.L": { x: -80, y: 0, z: 0 }, "lowerLeg.L": { x: 120, y: 0, z: 0 } };
+    for (const previous of [{} as Pose, kneeling]) {
+      const solved = poseFromWorldLandmarks(PUNCH_WORLD, previous, {
+        landmarks: PUNCH_IMAGE,
+        aspect: PUNCH_ASPECT,
+        segments: layoutFigure(TEST_BODY, true),
+      });
+      assert.ok(solved);
+      // The legs are behind the counter: their guessed knees and ankles are not used.
+      for (const name of ["upperLeg.L", "lowerLeg.L", "foot.L", "upperLeg.R", "lowerLeg.R", "foot.R"]) {
+        assert.equal(solved[name], undefined, name);
+      }
+      const j = posedJoints({ ...previous, ...solved } as Pose);
+      // A slight forward lean stays a slight lean.
+      const up = j["neck"].clone().sub(j["spine"]).normalize();
+      const lean = (Math.acos(Math.min(1, up.y)) * 180) / Math.PI;
+      assert.ok(lean < 35, `torso lean ${lean.toFixed(1)}`);
+      assert.ok(up.z > -0.1, "does not lean back");
+      // The punching hand reaches toward the camera, in front of the shoulder.
+      const reach = j["hand.R"].z - j["upperArm.R"].z;
+      assert.ok(reach > 0.2, `right hand forward ${reach.toFixed(2)}`);
+      // The other fist stays low, below the chest.
+      assert.ok(j["hand.L"].y < j["upperArm.L"].y - 0.3, "left hand low");
+      // Elbows bend the natural way (joint limits keep the forearm from folding backward).
+      for (const side of ["L", "R"]) assert.ok((solved["lowerArm." + side]?.x ?? 0) <= 1, `elbow ${side}`);
+      if (previous === kneeling) {
+        // A waist-up result leaves the old legs as they were, as before.
+        assert.deepEqual(solved["upperLeg.L"], undefined);
+      } else {
+        assert.ok(j["upperLeg.L"].y - j["foot.L"].y > 0.75, "standing legs");
+      }
+    }
+  });
+
+  it("does not pose legs whose feet are hidden", () => {
+    const pts = figurePoints({ "upperLeg.L": { x: -60, y: 0, z: 0 }, "lowerLeg.L": { x: 90, y: 0, z: 0 } });
+    const image = imageFromFigure(pts, 1, 0.5);
+    const world = mpFromFigure(pts);
+    const both = poseFromWorldLandmarks(world, {}, { landmarks: image, aspect: 1 });
+    assert.ok(both?.["upperLeg.L"], "visible foot: leg posed");
+    // In the app both landmark sets carry the photo's scores.
+    for (const i of [29, 31]) {
+      image[i] = { ...image[i], visibility: 0.2 };
+      world[i] = { ...world[i], visibility: 0.2 };
+    }
+    const hidden = poseFromWorldLandmarks(world, {}, { landmarks: image, aspect: 1 });
+    assert.ok(hidden);
+    assert.equal(hidden["upperLeg.L"], undefined);
+    assert.ok(hidden["upperLeg.R"], "the other leg is still posed");
+    // Knees and ankles with middling scores are guesses too.
+    const unsure = imageFromFigure(pts, 1, 0.5);
+    const unsureWorld = mpFromFigure(pts);
+    for (const i of [26, 28]) {
+      unsure[i] = { ...unsure[i], visibility: 0.45 };
+      unsureWorld[i] = { ...unsureWorld[i], visibility: 0.45 };
+    }
+    assert.equal(poseFromWorldLandmarks(unsureWorld, {}, { landmarks: unsure, aspect: 1 })?.["upperLeg.R"], undefined);
+  });
+
+  it("limits a torso lean read only from a short torso", () => {
+    const pts = figurePoints({});
+    const image = imageFromFigure(pts, 1, 0.5);
+    // Hips squeezed up toward the shoulders in the photo, world depth flat.
+    const sh = (image[11].y + image[12].y) / 2;
+    for (const i of [23, 24]) image[i] = { ...image[i], y: sh + (image[i].y - sh) * 0.45 };
+    const solved = poseFromWorldLandmarks(mpFromFigure(pts), {}, { landmarks: image, aspect: 1 });
+    assert.ok(solved);
+    const j = posedJoints(solved as Pose);
+    const up = j["neck"].clone().sub(j["spine"]).normalize();
+    const lean = (Math.acos(Math.min(1, up.y)) * 180) / Math.PI;
+    assert.ok(lean < 37, `lean ${lean.toFixed(1)}`);
+    assert.ok(lean > 15, `still leans ${lean.toFixed(1)}`);
+  });
+
+  it("marks joints at or past a crop's cut edge as unseen", () => {
+    const pts: MpLandmark[] = [
+      { x: 0.5, y: 0.2, z: 0, visibility: 0.9, presence: 0.9 },
+      { x: 0.5, y: 0.98, z: 0, visibility: 0.9, presence: 0.9 },
+      { x: 0.5, y: 1.2, z: 0, visibility: 0.9, presence: 0.9 },
+      { x: 0.0, y: 0.5, z: 0, visibility: 0.9, presence: 0.9 },
+    ];
+    // Top 60% of the photo, drawn 1:1 at the top-left of the canvas.
+    const out = uncropLandmarks(pts, { x0: 0, y0: 0, x1: 1, y1: 0.6 }, { offX: 0, offY: 0, scaleX: 1, scaleY: 0.6 });
+    assert.ok(Math.abs(out[0].y - 0.12) < 1e-9);
+    assert.equal(out[0].visibility, 0.9);
+    assert.equal(out[1].visibility, 0, "right at the cut");
+    assert.equal(out[2].presence, 0, "below the cut");
+    assert.equal(out[3].visibility, 0.9, "the photo's own left edge is not a cut");
   });
 
 });

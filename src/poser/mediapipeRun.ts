@@ -3,13 +3,16 @@
  * The pose model and its runtime are fetched the first time this is called,
  * not bundled into the page. The photo itself never leaves the browser.
  *
- * pose_landmarker_full is the fast default. When it finds no person, the photo
- * is tried again on a padded copy (tight crops often fail because the person
- * fills the frame), and if that also fails the larger pose_landmarker_heavy
- * model is loaded and tried on the raw and padded photo.
+ * pose_landmarker_full is the fast default. When it finds no person, or only a
+ * doubtful one (small, upside down or unsure), the photo is tried again on a
+ * padded copy (tight crops often fail because the person fills the frame) and
+ * on crops of its top part (a big foreground object can fool the person
+ * finder), then with the larger pose_landmarker_heavy model, and the most
+ * believable result is used.
  */
 
 import type { MpLandmark } from "./poseMatch.ts";
+import { detectionQuality, isConfident, pickDetection, uncropLandmarks, type DetectionQuality } from "./poseQuality.ts";
 
 const MODEL_BASE = "https://storage.googleapis.com/mediapipe-models/pose_landmarker";
 const MODEL_URL = `${MODEL_BASE}/pose_landmarker_full/float16/1/pose_landmarker_full.task`;
@@ -22,7 +25,15 @@ type PoseImage = HTMLImageElement | HTMLCanvasElement;
 type RawResult = { worldLandmarks?: MpLandmark[][]; landmarks?: MpLandmark[][] };
 type Detect = (image: PoseImage) => RawResult;
 
-export type PoseDetection = { world: MpLandmark[]; image: MpLandmark[]; aspect: number };
+export type PoseDetection = {
+  world: MpLandmark[];
+  image: MpLandmark[];
+  aspect: number;
+  /** How believable the chosen detection is. */
+  quality: DetectionQuality;
+  /** Which model and which try found it, for logs. */
+  source: string;
+};
 
 let loading: Promise<Detect> | null = null;
 let loadingHeavy: Promise<Detect> | null = null;
@@ -176,17 +187,75 @@ export function unpadLandmarks(points: readonly MpLandmark[], padX: number, padY
   return points.map((p) => ({ ...p, x: p.x * (1 + 2 * padX) - padX, y: p.y * (1 + 2 * padY) - padY }));
 }
 
-function paddedAttempt(detect: Detect, image: PoseImage): RawResult | null {
-  const padded = paddedCanvas(image, RETRY_PADDING);
-  if (!padded) return null;
-  const result = run(detect, padded.canvas);
-  if (!found(result) || !result) return null;
+type Attempt = { label: string; build: (image: PoseImage) => { canvas: PoseImage; unmap: (points: MpLandmark[]) => MpLandmark[] } | null };
+
+const RAW: Attempt = { label: "photo", build: (image) => ({ canvas: image, unmap: (p) => p }) };
+
+const PADDED: Attempt = {
+  label: "padded",
+  build: (image) => {
+    const padded = paddedCanvas(image, RETRY_PADDING);
+    if (!padded) return null;
+    return { canvas: padded.canvas, unmap: (p) => unpadLandmarks(p, padded.padX, padded.padY) };
+  },
+};
+
+/** Share of the photo height kept by the top crops. */
+export const TOP_CROPS = [0.8, 0.65, 0.5];
+
+/**
+ * The top part of the photo on a square canvas. A big object at the bottom of
+ * the frame (a counter, a table, a fist punched at the camera) can pull the
+ * person finder onto itself; the head and shoulders are nearly always in the
+ * upper part. Joints guessed below the crop are marked as not seen.
+ */
+function topCrop(share: number): Attempt {
   return {
-    worldLandmarks: result.worldLandmarks,
-    landmarks: [unpadLandmarks(result.landmarks![0], padded.padX, padded.padY)],
+    label: `top ${Math.round(share * 100)}%`,
+    build: (image) => {
+      if (typeof document === "undefined") return null;
+      const { width, height } = imageSize(image);
+      if (!(width > 0 && height > 0)) return null;
+      const cropH = Math.round(height * share);
+      const side = Math.max(width, cropH);
+      const offX = Math.round((side - width) / 2);
+      const offY = Math.round((side - cropH) / 2);
+      const canvas = document.createElement("canvas");
+      canvas.width = side;
+      canvas.height = side;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.fillStyle = "#808080";
+      ctx.fillRect(0, 0, side, side);
+      ctx.drawImage(image, 0, 0, width, cropH, offX, offY, width, cropH);
+      const box = { x0: 0, y0: 0, x1: 1, y1: cropH / height };
+      const map = { offX: offX / side, offY: offY / side, scaleX: side / width, scaleY: side / height };
+      return { canvas, unmap: (p) => uncropLandmarks(p, box, map) };
+    },
   };
 }
 
+const RETRIES: Attempt[] = [PADDED, ...TOP_CROPS.map(topCrop)];
+
+type Candidate = { world: MpLandmark[]; image: MpLandmark[]; quality: DetectionQuality; model: "full" | "heavy"; label: string };
+
+function attempt(detect: Detect, image: PoseImage, how: Attempt, model: "full" | "heavy", aspect: number): Candidate | null {
+  const built = how.build(image);
+  if (!built) return null;
+  const result = run(detect, built.canvas);
+  if (!found(result) || !result) return null;
+  const world = result.worldLandmarks![0];
+  const flat = built.unmap(result.landmarks![0]);
+  return { world, image: flat, quality: detectionQuality(flat, aspect), model, label: how.label };
+}
+
+/**
+ * Find the person in the photo. The full model on the photo as is comes first,
+ * and is used when it gives a confident, upright, full-size skeleton (most
+ * photos). Otherwise the photo is also tried padded and as top crops, then
+ * with the heavy model, and the most believable detection wins (see
+ * poseQuality.ts). Null when no try finds a person.
+ */
 export async function detectPose(image: PoseImage): Promise<PoseDetection | null> {
   if (!loading) loading = createLandmarker(MODEL_URL);
   let detect: Detect;
@@ -199,41 +268,47 @@ export async function detectPose(image: PoseImage): Promise<PoseDetection | null
 
   runs = 0;
   runErrors = [];
-  let result = run(detect, image);
-  if (!found(result)) result = paddedAttempt(detect, image);
-  if (!found(result)) {
-    // Last resort: the heavy model, loaded only now and kept for later photos.
+  const { width, height } = imageSize(image);
+  const aspect = height > 0 ? width / height : 1;
+  const candidates: Candidate[] = [];
+  const add = (c: Candidate | null) => {
+    if (c) candidates.push(c);
+    return c;
+  };
+  const first = add(attempt(detect, image, RAW, "full", aspect));
+  if (!first || !isConfident(first.quality)) {
+    for (const how of RETRIES) add(attempt(detect, image, how, "full", aspect));
+    // Then the heavy model, loaded only now and kept for later photos.
     try {
       if (!loadingHeavy) loadingHeavy = createLandmarker(HEAVY_MODEL_URL);
       const heavy = await loadingHeavy;
-      result = run(heavy, image);
-      if (!found(result)) result = paddedAttempt(heavy, image);
+      for (const how of [RAW, ...RETRIES]) add(attempt(heavy, image, how, "heavy", aspect));
     } catch {
       loadingHeavy = null;
     }
   }
-  if (!found(result) && runs > 0 && runErrors.length === runs) {
+  if (!candidates.length && runs > 0 && runErrors.length === runs) {
     // Every attempt crashed inside the runtime: that is not "no person found".
     // Start fresh next time, since a crashed runtime stays broken.
     loading = null;
     loadingHeavy = null;
     throw new PoseModelError("run", `the pose model stopped with an error (${runErrors[0]})`);
   }
-  if (!found(result) || !result) return null;
+  const best = candidates[pickDetection(candidates.map((c) => c.quality))];
+  if (!best) return null;
 
-  const world = result.worldLandmarks![0];
-  const flat = result.landmarks![0];
   const withScore = (point: MpLandmark, index: number): MpLandmark => ({
     x: point.x,
     y: point.y,
     z: point.z,
-    visibility: flat[index]?.visibility ?? point.visibility,
-    presence: flat[index]?.presence ?? point.presence,
+    visibility: best.image[index]?.visibility ?? point.visibility,
+    presence: best.image[index]?.presence ?? point.presence,
   });
-  const { width, height } = imageSize(image);
   return {
-    world: world.map(withScore),
-    image: flat.map(withScore),
-    aspect: height > 0 ? width / height : 1,
+    world: best.world.map(withScore),
+    image: best.image.map(withScore),
+    aspect,
+    quality: best.quality,
+    source: `${best.model} model, ${best.label}`,
   };
 }
