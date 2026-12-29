@@ -1,5 +1,7 @@
 import {
+  BackSide,
   BoxGeometry,
+  BufferAttribute,
   BufferGeometry,
   ConeGeometry,
   CylinderGeometry,
@@ -11,7 +13,9 @@ import {
   MeshStandardMaterial,
   SphereGeometry,
 } from "three";
-import type { PropData, PropKind } from "./types.ts";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { mergePieces, ModelImportError, normalizeModel, type ModelAsset, type ModelPiece } from "./model.ts";
+import type { PropData, PropKind, Vec3 } from "./types.ts";
 
 const DEG = Math.PI / 180;
 const SHARED = new Map<PropKind, BufferGeometry>();
@@ -36,6 +40,80 @@ export function propGeometry(kind: PropKind): BufferGeometry {
   return geo;
 }
 
+export type ModelGeometry = { geometry: BufferGeometry; size: Vec3 };
+const MODELS = new Map<string, Promise<ModelGeometry>>();
+const READY = new Map<string, ModelGeometry>();
+
+/** The unit geometry of an imported model, once it has been built. */
+export function readyModelGeometry(id: string | undefined): ModelGeometry | undefined {
+  return id ? READY.get(id) : undefined;
+}
+
+/**
+ * Build one merged, normalized geometry from a compact GLB with Three's GLTFLoader.
+ * Shared by every prop using the asset; never disposed during a session (undo may need it).
+ */
+export function loadModelGeometry(asset: ModelAsset): Promise<ModelGeometry> {
+  const hit = MODELS.get(asset.id);
+  if (hit) return hit;
+  const job = parseModel(asset.bytes).then((g) => {
+    READY.set(asset.id, g);
+    return g;
+  });
+  job.catch(() => MODELS.delete(asset.id));
+  MODELS.set(asset.id, job);
+  return job;
+}
+
+async function parseModel(bytes: Uint8Array): Promise<ModelGeometry> {
+  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  const gltf = await new Promise<{ scene: Group }>((resolve, reject) => {
+    try {
+      new GLTFLoader().parse(buf, "", (g) => resolve(g as unknown as { scene: Group }), (err) => reject(err));
+    } catch (err) {
+      reject(err);
+    }
+  }).catch((err: unknown) => {
+    throw new ModelImportError("That model couldn't be read (" + String((err as Error)?.message ?? err).slice(0, 120) + ").");
+  });
+  gltf.scene.updateMatrixWorld(true);
+  const pieces: ModelPiece[] = [];
+  gltf.scene.traverse((obj) => {
+    const mesh = obj as Mesh;
+    if (!mesh.isMesh || !mesh.geometry) return;
+    const g = mesh.geometry;
+    const pos = g.getAttribute("position");
+    if (!pos) return;
+    const position = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) {
+      position[i * 3] = pos.getX(i);
+      position[i * 3 + 1] = pos.getY(i);
+      position[i * 3 + 2] = pos.getZ(i);
+    }
+    const nrm = g.getAttribute("normal");
+    let normal: Float32Array | null = null;
+    if (nrm && nrm.count === pos.count) {
+      normal = new Float32Array(nrm.count * 3);
+      for (let i = 0; i < nrm.count; i++) {
+        normal[i * 3] = nrm.getX(i);
+        normal[i * 3 + 1] = nrm.getY(i);
+        normal[i * 3 + 2] = nrm.getZ(i);
+      }
+    }
+    pieces.push({ position, normal, index: g.index ? g.index.array : null, matrix: mesh.matrixWorld.elements });
+  });
+  if (!pieces.length) throw new ModelImportError("That model has no triangle meshes to import.");
+  const model = normalizeModel(mergePieces(pieces));
+  const geometry = new BufferGeometry();
+  geometry.setAttribute("position", new BufferAttribute(model.position, 3));
+  geometry.setIndex(new BufferAttribute(model.index, 1));
+  if (model.normal) geometry.setAttribute("normal", new BufferAttribute(model.normal, 3));
+  else geometry.computeVertexNormals();
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  return { geometry, size: model.size };
+}
+
 export class PropView {
   readonly group = new Group();
   readonly mesh: Mesh;
@@ -48,12 +126,20 @@ export class PropView {
 
   constructor(data: PropData) {
     this.data = data;
-    this.beauty = new MeshStandardMaterial({ color: data.color, roughness: 0.72, metalness: 0.04 });
-    this.anima = new MeshStandardMaterial({ color: data.color, roughness: 0.4, metalness: 0.08 });
-    this.mask = new MeshBasicMaterial({ color: data.color });
+    // Imported models often have open or single-sided parts, so they draw both faces.
+    const side = data.kind === "model" ? DoubleSide : undefined;
+    this.beauty = new MeshStandardMaterial({ color: data.color, roughness: 0.72, metalness: 0.04, ...(side ? { side } : {}) });
+    this.anima = new MeshStandardMaterial({ color: data.color, roughness: 0.4, metalness: 0.08, ...(side ? { side } : {}) });
+    this.mask = new MeshBasicMaterial({ color: data.color, ...(side ? { side } : {}) });
+    // Both-sided faces would shadow themselves (striped acne); cast from the back like a cube does.
+    if (side) {
+      this.beauty.shadowSide = BackSide;
+      this.anima.shadowSide = BackSide;
+    }
     this.normal = new MeshNormalMaterial({ side: DoubleSide });
     this.wire = new MeshBasicMaterial({ color: "#ffffff", wireframe: true });
-    this.mesh = new Mesh(propGeometry(data.kind), this.beauty);
+    const geo = data.kind === "model" ? (readyModelGeometry(data.model)?.geometry ?? propGeometry("box")) : propGeometry(data.kind);
+    this.mesh = new Mesh(geo, this.beauty);
     this.mesh.castShadow = true;
     this.mesh.receiveShadow = true;
     this.mesh.name = data.id;
@@ -84,3 +170,4 @@ export class PropView {
     this.wire.dispose();
   }
 }
+

@@ -23,6 +23,11 @@ import { posedJoints, mpFromFigure, imageFromFigure, TEST_BODY, WIDE_STANCE_ASPE
 import { detectionQuality, isConfident, pickDetection, uncropLandmarks } from "./poseQuality.ts";
 import { PoseModelError, poseLoadMessage, unpadLandmarks } from "./mediapipeRun.ts";
 import type { Pose } from "./pose.ts";
+import { Box3 } from "three";
+import { compactGlb, countTriangles, loadSavedModels, mergePieces, MODEL_TRIANGLE_LIMIT, ModelImportError, modelNameFromFile, normalizeModel, prepareModel, readGltf, savedModels, type ModelAsset } from "./model.ts";
+import { awkwardChairGlb, buildBoxModel, chairParts, heavyGridGlb } from "./modelFixture.ts";
+import { loadModelGeometry, PropView } from "./prop.ts";
+import { historySnapshot, makeModelProp } from "./state.ts";
 
 const adult: BodyParams = {
   sex: 1,
@@ -1428,3 +1433,117 @@ describe("figure mesh winding", () => {
     });
   }
 });
+
+
+describe("imported glTF / GLB props", () => {
+  it("reads a GLB, counts triangles per node and drops textures from the stored copy", () => {
+    const file = awkwardChairGlb(60_000);
+    const doc = readGltf(file);
+    assert.equal(countTriangles(doc.json), 6 * 12);
+    const asset = prepareModel(file, "Wooden_Chair.glb");
+    assert.equal(asset.triangles, 72);
+    assert.equal(asset.name, "Wooden Chair");
+    assert.ok(asset.bytes.length < file.length - 59_000, "texture bytes are not stored");
+    const compact = readGltf(asset.bytes).json;
+    assert.equal(compact.images, undefined);
+    assert.equal(compact.materials, undefined);
+    assert.equal(countTriangles(compact), 72);
+    // Same file twice gives the same asset id, so it is stored once.
+    assert.equal(prepareModel(file, "again.glb").id, asset.id);
+    assert.equal(modelNameFromFile("C:\\models\\chair.gltf"), "chair");
+  });
+
+  it("merges the pieces with their node transforms into one geometry", () => {
+    const tri = { position: [0, 0, 0, 1, 0, 0, 0, 1, 0], normal: [0, 0, 1, 0, 0, 1, 0, 0, 1], index: [0, 1, 2] };
+    const moved = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1];
+    const mirrored = [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const m = mergePieces([
+      { ...tri, matrix: moved },
+      { ...tri, matrix: mirrored },
+    ]);
+    assert.equal(m.position.length, 18);
+    assert.deepEqual(Array.from(m.position.slice(0, 3)), [5, 0, 0]);
+    assert.deepEqual(Array.from(m.position.slice(9, 12)), [-0, 0, 0].map((v) => v + 0));
+    assert.equal(m.position[12], -1);
+    assert.deepEqual(Array.from(m.index), [0, 1, 2, 3, 5, 4], "the mirrored piece keeps facing out");
+    // Normals stay +Z for both (the mirror flips X only).
+    assert.ok(Math.abs(m.normal![2] - 1) < 1e-6 && Math.abs(m.normal![11] - 1) < 1e-6);
+    const n = normalizeModel(m);
+    assert.ok(Math.abs(Math.max(n.size.x, n.size.y, n.size.z) - 1) < 1e-6);
+    for (let i = 0; i < n.position.length; i++) assert.ok(Math.abs(n.position[i]) <= 0.5 + 1e-6);
+  });
+
+  it("scales a huge, sideways, off-centre chair to about a metre, centred and on the floor", async () => {
+    const asset = prepareModel(awkwardChairGlb(), "chair.glb");
+    const geo = await loadModelGeometry(asset);
+    assert.equal(geo.geometry.index!.count, 72 * 3);
+    // Lying on its back: the 91 cm height runs along Z, so Z is the 1 m side.
+    assert.ok(Math.abs(geo.size.z - 1) < 1e-6, "largest side is 1 m: " + JSON.stringify(geo.size));
+    assert.ok(Math.abs(geo.size.x - 44 / 91) < 1e-4);
+    assert.ok(Math.abs(geo.size.y - 42 / 91) < 1e-4);
+    const bb = geo.geometry.boundingBox!;
+    assert.ok(Math.abs(bb.min.x + 0.5) < 1e-6 && Math.abs(bb.max.y - 0.5) < 1e-6 && Math.abs(bb.max.z - 0.5) < 1e-6);
+    const prop = makeModelProp(3, 0, asset.name, asset.id, geo.size);
+    prop.position.x = 1.2;
+    prop.position.z = -0.4;
+    const view = new PropView(prop);
+    view.group.updateMatrixWorld(true);
+    const world = new Box3().setFromObject(view.group);
+    assert.ok(Math.abs(world.min.y) < 1e-6, "sits on the floor");
+    assert.ok(Math.abs((world.min.x + world.max.x) / 2 - 1.2) < 1e-6, "centred on its origin in X");
+    assert.ok(Math.abs((world.min.z + world.max.z) / 2 + 0.4) < 1e-6, "centred on its origin in Z");
+    assert.ok(Math.abs(world.max.z - world.min.z - 1) < 1e-6);
+    view.dispose();
+  });
+
+  it("refuses more than 80,000 triangles with a message to export a lighter mesh", () => {
+    assert.equal(MODEL_TRIANGLE_LIMIT, 80_000);
+    assert.equal(prepareModel(heavyGridGlb(200), "ok.glb").triangles, 80_000);
+    assert.throws(
+      () => prepareModel(heavyGridGlb(201), "scan.glb"),
+      (e: unknown) => e instanceof ModelImportError && /80,802 triangles/.test(e.message) && /lighter mesh/.test(e.message),
+    );
+  });
+
+  it("explains bad or unsupported files instead of crashing", () => {
+    const msg = (bytes: Uint8Array) => {
+      try {
+        prepareModel(bytes, "x.gltf");
+        return "";
+      } catch (e) {
+        assert.ok(e instanceof ModelImportError);
+        return (e as Error).message;
+      }
+    };
+    assert.match(msg(buildBoxModel(chairParts(), { externalBin: true })), /separate file/);
+    assert.match(msg(buildBoxModel(chairParts(), { extensionsRequired: ["KHR_draco_mesh_compression"] })), /Draco/);
+    assert.match(msg(new TextEncoder().encode("solid cube\nfacet normal 0 0 1")), /not a glTF/);
+    assert.match(msg(new Uint8Array(4)), /empty|not a glTF/);
+    assert.equal(prepareModel(buildBoxModel(chairParts(), { embeddedGltf: true }), "embedded.gltf").triangles, 72);
+    assert.ok(compactGlb(readGltf(buildBoxModel(chairParts(), { embeddedGltf: true }))).length > 0);
+  });
+
+  it("stores the GLB once in a saved scene, and undo snapshots hold only the asset id", () => {
+    const asset: ModelAsset = prepareModel(awkwardChairGlb(), "chair.glb");
+    const assets = new Map([[asset.id, asset]]);
+    const size = { x: 0.48, y: 0.46, z: 1 };
+    const a = makeModelProp(1, 0, "chair", asset.id, size);
+    const b = { ...clone(a), id: "p2", name: "chair copy" };
+    const scene = defaultScene();
+    scene.props = [a, b, makeProp(3, "box", 2)];
+    const models = savedModels(scene.props, assets);
+    assert.deepEqual(Object.keys(models), [asset.id]);
+    const json = JSON.stringify({ version: 1, state: scene, models });
+    const needle = models[asset.id].glb.slice(0, 64);
+    assert.equal(json.split(needle).length - 1, 1, "the bytes appear once");
+    const back = loadSavedModels(JSON.parse(json).models);
+    assert.equal(back.length, 1);
+    assert.deepEqual(Array.from(back[0].bytes), Array.from(asset.bytes));
+    const snap = JSON.stringify(historySnapshot(scene));
+    assert.ok(!snap.includes(needle), "no GLB in the undo snapshot");
+    assert.ok(snap.length < 6000, "no vertices in the undo snapshot: " + snap.length);
+    assert.equal(normalizeProp(JSON.parse(snap).props[1], 2)?.model, asset.id);
+    assert.equal(normalizeProp({ ...a, model: undefined }, 1), null);
+  });
+});
+

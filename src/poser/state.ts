@@ -111,6 +111,7 @@ const PROP_SIZE: Record<PropKind, { x: number; y: number; z: number }> = {
   sphere: { x: 0.36, y: 0.36, z: 0.36 },
   cylinder: { x: 0.22, y: 1.1, z: 0.22 },
   pyramid: { x: 0.5, y: 0.55, z: 0.5 },
+  model: { x: 1, y: 1, z: 1 },
 };
 
 export function makeProp(index: number, kind: PropKind, slot = 0): PropData {
@@ -129,16 +130,27 @@ export function makeProp(index: number, kind: PropKind, slot = 0): PropData {
   };
 }
 
+/**
+ * An imported model. Size is its normalized size in metres (largest side about 1 m),
+ * and it stands on the floor like a new cube. The prop only holds the asset id.
+ */
+export function makeModelProp(index: number, slot: number, name: string, model: string, size: Vec3): PropData {
+  const base = makeProp(index, "model", slot);
+  const s = { x: clampPropAxis(size.x), y: clampPropAxis(size.y), z: clampPropAxis(size.z) };
+  return { ...base, name: name.slice(0, 40) || base.name, model, size: s, uniform: true, position: v3(slot * 0.55, s.y / 2, 0.85) };
+}
+
 function axis(n: unknown, fallback: number): number {
   const v = Number(n);
   if (!Number.isFinite(v)) return fallback;
   return Math.min(6, Math.max(0.02, v));
 }
 
-/** Drop a prop that is not one of the four kinds. Old scenes have none. */
+/** Drop a prop that is not one of the known kinds, or a model without an asset id. Old scenes have none. */
 export function normalizeProp(raw: Partial<PropData> | null | undefined, index: number): PropData | null {
   const kind = raw?.kind;
-  if (kind !== "box" && kind !== "sphere" && kind !== "cylinder" && kind !== "pyramid") return null;
+  if (kind !== "box" && kind !== "sphere" && kind !== "cylinder" && kind !== "pyramid" && kind !== "model") return null;
+  if (kind === "model" && !(typeof raw?.model === "string" && /^m[0-9a-f]{16}$/.test(raw.model))) return null;
   const base = makeProp(index, kind, index);
   return {
     ...base,
@@ -162,6 +174,17 @@ export function normalizeProp(raw: Partial<PropData> | null | undefined, index: 
       z: axis(raw?.size?.z, base.size.z),
     },
     uniform: raw?.uniform === true,
+    ...(kind === "model" ? { model: raw!.model } : {}),
+  };
+}
+
+/** What undo and redo store: the plain scene, props carry only an asset id. */
+export function historySnapshot(state: SceneState) {
+  return {
+    figures: state.figures,
+    props: state.props ?? [],
+    selection: state.selection,
+    jointLimits: state.jointLimits,
   };
 }
 

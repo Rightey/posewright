@@ -24,7 +24,8 @@ import {
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
 import { createDepthMaterial, fitDepthRange, FigureView } from "./figure.ts";
-import { PropView } from "./prop.ts";
+import { loadModelGeometry, PropView } from "./prop.ts";
+import { loadSavedModels, ModelImportError, prepareModel, savedModels, type ModelAsset } from "./model.ts";
 import { FACE_PRESETS, applyFaceOffset, clampFace, clampFaceOffsets } from "./face.ts";
 import { bodyCoverage, drawOpenPose, openPoseJson, type PersonPose } from "./openpose.ts";
 import { mirrorPose, POSE_PRESETS, writeHand, writeToes, composedEuler, clampEuler, jointNames, jointsToPose, poseToJoints, type Pose } from "./pose.ts";
@@ -51,6 +52,8 @@ import {
   FIGURE_COLORS,
   makeFigure,
   makeProp,
+  makeModelProp,
+  historySnapshot,
   normalizeProp,
   objectNudgeAxis,
   clampPropAxis,
@@ -151,6 +154,8 @@ export class PoserEngine {
   private overlay: HTMLCanvasElement;
   private crop: HTMLDivElement;
   private hint: HTMLDivElement;
+  /** Imported model assets by id. Kept out of SceneState so undo never copies them. */
+  private models = new Map<string, ModelAsset>();
   private undoStack: string[] = [];
   private redoStack: string[] = [];
   private raf = 0;
@@ -462,12 +467,7 @@ export class PoserEngine {
   }
 
   private historyBlob() {
-    return {
-      figures: this.state.figures,
-      props: this.state.props ?? [],
-      selection: this.state.selection,
-      jointLimits: this.state.jointLimits,
-    };
+    return historySnapshot(this.state);
   }
 
   private restore(json: string) {
@@ -559,6 +559,33 @@ export class PoserEngine {
     this.state.selection = { figureId: this.state.selection.figureId, bone: null, facePoint: null, propId: prop.id };
     this.attachProp(prop);
     this.touch();
+  }
+
+  /**
+   * Import a .glb or self-contained .gltf as one prop. Returns an error message for the
+   * panel, or null when it worked. Everything stays in the browser.
+   */
+  async importModel(file: File): Promise<string | null> {
+    const props = this.state.props ?? (this.state.props = []);
+    if (props.length >= 16) return "Sixteen objects is the maximum.";
+    try {
+      const fresh = prepareModel(new Uint8Array(await file.arrayBuffer()), file.name);
+      const asset = this.models.get(fresh.id) ?? fresh;
+      const geo = await loadModelGeometry(asset);
+      this.models.set(asset.id, asset);
+      const list = this.state.props ?? (this.state.props = []);
+      if (list.length >= 16) return "Sixteen objects is the maximum.";
+      this.pushHistory();
+      const prop = makeModelProp(this.nextId++, list.length, fresh.name, asset.id, geo.size);
+      list.push(prop);
+      this.state.selection = { figureId: this.state.selection.figureId, bone: null, facePoint: null, propId: prop.id };
+      this.attachProp(prop);
+      this.touch();
+      return null;
+    } catch (err) {
+      if (err instanceof ModelImportError) return err.message;
+      return "That model couldn't be imported (" + String((err as Error)?.message ?? err).slice(0, 120) + ").";
+    }
   }
 
   selectProp(id: string) {
@@ -2201,7 +2228,14 @@ export class PoserEngine {
   }
 
   async saveScene() {
-    const payload = { version: 1, state: this.state, camera: this.cameraBlob(), reference: this.savedReference() };
+    // Imported models are stored once each, as base64 GLB, beside the state (props only hold the id).
+    const payload = {
+      version: 1,
+      state: this.state,
+      camera: this.cameraBlob(),
+      reference: this.savedReference(),
+      models: savedModels(this.state.props ?? [], this.models),
+    };
     const png = new Uint8Array(await (await this.exportPng("model")).arrayBuffer());
     const withScene = embedPngText(png, SCENE_PNG_KEY, JSON.stringify(payload));
     downloadBlob(new Blob([withScene as BlobPart], { type: "image/png" }), `posewright-scene-${stamp()}.png`);
@@ -2217,13 +2251,23 @@ export class PoserEngine {
     const isPng = buf.length > 8 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71;
     const embedded = isPng ? readPngText(buf, SCENE_PNG_KEY) : null;
     if (isPng && !embedded) throw new Error("That PNG has no Posewright scene.");
-    let data: { version: number; state: SceneState; camera?: ReturnType<PoserEngine["cameraBlob"]>; reference?: unknown };
+    let data: { version: number; state: SceneState; camera?: ReturnType<PoserEngine["cameraBlob"]>; reference?: unknown; models?: unknown };
     try {
       data = JSON.parse(embedded ?? new TextDecoder().decode(buf));
     } catch {
       throw new Error("That file is not a Posewright scene.");
     }
     if (!data?.state?.figures) throw new Error("That file is not a Posewright scene.");
+    // Build imported model geometry before anything is replaced.
+    const missingModels = new Set<string>();
+    for (const asset of loadSavedModels(data.models)) {
+      try {
+        await loadModelGeometry(this.models.get(asset.id) ?? asset);
+        if (!this.models.has(asset.id)) this.models.set(asset.id, asset);
+      } catch {
+        missingModels.add(asset.id);
+      }
+    }
     this.pushHistory();
     for (const v of this.views) v.dispose();
     this.views = [];
@@ -2233,7 +2277,7 @@ export class PoserEngine {
     this.state.props = (data.state.props ?? [])
       .slice(0, 16)
       .map((raw, i) => normalizeProp(raw, i + 1))
-      .filter((p): p is PropData => p != null);
+      .filter((p): p is PropData => p != null && (p.kind !== "model" || (this.models.has(p.model!) && !missingModels.has(p.model!))));
     this.state.selection = data.state.selection ?? { figureId: this.state.figures[0]?.id ?? null, bone: null };
     this.state.jointLimits = data.state.jointLimits ?? true;
     this.state.showJoints = data.state.showJoints ?? true;
