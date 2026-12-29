@@ -27,24 +27,71 @@ export type PoseDetection = { world: MpLandmark[]; image: MpLandmark[]; aspect: 
 let loading: Promise<Detect> | null = null;
 let loadingHeavy: Promise<Detect> | null = null;
 
-async function createLandmarker(modelAssetPath: string): Promise<Detect> {
-  const vision = await import("@mediapipe/tasks-vision");
-  const fileset = await vision.FilesetResolver.forVisionTasks();
+/** Where the MediaPipe runtime (WASM) can come from, tried in order. */
+const WASM_BASES = [
+  "https://www.gstatic.com/mediapipe/tasks-vision/1.5.0",
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm",
+];
+
+/** Load failure with the step that failed, so the panel can say what went wrong. */
+export class PoseModelError extends Error {
+  readonly step: "runtime" | "model" | "start";
+  constructor(step: "runtime" | "model" | "start", detail: string) {
+    super(detail);
+    this.step = step;
+    this.name = "PoseModelError";
+  }
+}
+
+function describe(err: unknown): string {
+  if (err instanceof Error) return err.message || err.name;
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object" && "type" in err) return `${String((err as { type: unknown }).type)} event`;
+  return String(err);
+}
+
+async function fetchBytes(url: string): Promise<Uint8Array> {
+  let response: Response;
+  try {
+    response = await fetch(url, { mode: "cors", credentials: "omit" });
+  } catch (err) {
+    throw new PoseModelError("model", `download blocked or offline (${describe(err)})`);
+  }
+  if (!response.ok) throw new PoseModelError("model", `download failed (HTTP ${response.status})`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+async function createLandmarker(modelUrl: string): Promise<Detect> {
+  let vision: typeof import("@mediapipe/tasks-vision");
+  try {
+    vision = await import("@mediapipe/tasks-vision");
+  } catch (err) {
+    throw new PoseModelError("runtime", describe(err));
+  }
+  // Download the model ourselves so a blocked download is reported clearly
+  // and the runtime gets the bytes directly instead of a URL.
+  const modelAssetBuffer = await fetchBytes(modelUrl);
   const options = (delegate: "GPU" | "CPU") => ({
-    baseOptions: { modelAssetPath, delegate },
+    baseOptions: { modelAssetBuffer, delegate },
     runningMode: "IMAGE" as const,
     numPoses: 1,
     minPoseDetectionConfidence: 0.25,
     minPosePresenceConfidence: 0.25,
     minTrackingConfidence: 0.25,
   });
-  let landmarker;
-  try {
-    landmarker = await vision.PoseLandmarker.createFromOptions(fileset, options("GPU"));
-  } catch {
-    landmarker = await vision.PoseLandmarker.createFromOptions(fileset, options("CPU"));
+  const failures: string[] = [];
+  for (const base of WASM_BASES) {
+    const fileset = await vision.FilesetResolver.forVisionTasks(base);
+    for (const delegate of ["GPU", "CPU"] as const) {
+      try {
+        const landmarker = await vision.PoseLandmarker.createFromOptions(fileset, options(delegate));
+        return (source: PoseImage) => landmarker.detect(source);
+      } catch (err) {
+        failures.push(`${new URL(base).host} ${delegate}: ${describe(err)}`);
+      }
+    }
   }
-  return (source: PoseImage) => landmarker.detect(source);
+  throw new PoseModelError("start", failures.join("; "));
 }
 
 function imageSize(image: PoseImage): { width: number; height: number } {
@@ -113,7 +160,7 @@ export async function detectPose(image: PoseImage): Promise<PoseDetection | null
     detect = await loading;
   } catch (err) {
     loading = null;
-    throw err instanceof Error ? err : new Error("Could not load the pose model.");
+    throw err instanceof Error ? err : new PoseModelError("start", describe(err));
   }
 
   let result = run(detect, image);

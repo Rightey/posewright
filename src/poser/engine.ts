@@ -853,8 +853,10 @@ export class PoserEngine {
     let landmarks;
     try {
       landmarks = await detectPose(image);
-    } catch {
-      return "Could not load the pose model. Check the connection and try again.";
+    } catch (err) {
+      console.error("Posewright: pose model failed to load", err);
+      const detail = err instanceof Error && err.message ? ` Details: ${err.message.slice(0, 300)}` : "";
+      return `Could not load the pose model. Check the connection and try again.${detail}`;
     }
     if (!landmarks) return "No person found. Photographs of real people work; drawings and anime usually do not.";
     this.camera.updateMatrixWorld();
