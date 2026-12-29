@@ -1390,3 +1390,39 @@ describe("pose match improvements", () => {
   });
 
 });
+
+describe("figure mesh winding", () => {
+  // Faces must be counter-clockwise from outside so front-face culling keeps the
+  // near surface. Inside-out shapes hid the nose and the chest volumes.
+  const bodyParams: BodyParams = { sex: 0, age: 30, heightCm: 168, mass: 0.5, muscle: 0.5, shoulder: 1, hip: 1, torso: 1, leg: 1 };
+  for (const [label, choice] of [["tube", { hands: false, feet: false }], ["detailed", { hands: true, feet: true }]] as const) {
+    it(`faces outward on the ${label} figure, head and chest included`, () => {
+      const segs = layoutFigure(bodyParams, true);
+      const index = new Map(segs.map((s, i) => [s.name, i]));
+      const geom = buildFigureGeometry(segs, bodyParams, index, choice);
+      const pos = geom.getAttribute("position");
+      const nrm = geom.getAttribute("normal");
+      const idx = geom.getIndex();
+      const count = idx ? idx.count : pos.count;
+      const at = (k: number) => (idx ? idx.getX(k) : k);
+      let bad = 0;
+      let total = 0;
+      const p = [new Vector3(), new Vector3(), new Vector3()];
+      const n = new Vector3();
+      for (let k = 0; k + 2 < count; k += 3) {
+        n.set(0, 0, 0);
+        for (let j = 0; j < 3; j++) {
+          const v = at(k + j);
+          p[j].set(pos.getX(v), pos.getY(v), pos.getZ(v));
+          n.add(new Vector3(nrm.getX(v), nrm.getY(v), nrm.getZ(v)));
+        }
+        const face = new Vector3().subVectors(p[1], p[0]).cross(new Vector3().subVectors(p[2], p[0]));
+        if (face.lengthSq() < 1e-14) continue;
+        total++;
+        if (face.dot(n) < 0) bad++;
+      }
+      assert.ok(total > 0);
+      assert.ok(bad / total < 0.01, `${bad} of ${total} faces point inward`);
+    });
+  }
+});

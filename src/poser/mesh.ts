@@ -132,13 +132,13 @@ function addTube(b: Builder, seg: Segment, bone: number, parent: number, taper?:
   // Caps so depth and normals stay closed at fingertips and limb ends.
   const n0 = axis.clone().negate();
   const cap0 = b.push(head, n0, bone, parent, parent >= 0 ? 0.45 : 0);
-  for (let s = 0; s < segs; s++) b.tri(cap0, start + s + 1, start + s);
+  for (let s = 0; s < segs; s++) b.tri(cap0, start + s, start + s + 1);
   const n1 = axis.clone();
   const ring = start + rings * row;
   // A tapered end plugs into a MakeHuman part, which closes it, so it needs no cap.
   if (taper) return;
   const cap1 = b.push(tail, n1, bone, parent, 0);
-  for (let s = 0; s < segs; s++) b.tri(cap1, ring + s, ring + s + 1);
+  for (let s = 0; s < segs; s++) b.tri(cap1, ring + s + 1, ring + s);
 }
 
 function addEllipsoid(
@@ -179,8 +179,9 @@ function addEllipsoid(
     for (let ix = 0; ix < slices; ix++) {
       const a = start + iy * row + ix;
       const c = a + row;
-      b.tri(a, c, a + 1);
-      b.tri(a + 1, c, c + 1);
+      // Outward-facing: CCW when viewed from outside (rows run top to bottom).
+      b.tri(a, a + 1, c);
+      b.tri(a + 1, c + 1, c);
     }
   }
 }
