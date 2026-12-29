@@ -19,8 +19,8 @@ import { clampReference, defaultReference, normalizeReference, referenceRect } f
 import type { BodyParams } from "./types.ts";
 import { encodeZip } from "./zip.ts";
 import { poseFromWorldLandmarks, type MpLandmark } from "./poseMatch.ts";
-import { posedJoints, mpFromFigure, imageFromFigure, TEST_BODY, type Fig } from "./poseMatchFixture.ts";
-import { unpadLandmarks } from "./mediapipeRun.ts";
+import { posedJoints, mpFromFigure, imageFromFigure, TEST_BODY, WIDE_STANCE_ASPECT, WIDE_STANCE_IMAGE, WIDE_STANCE_WORLD, type Fig } from "./poseMatchFixture.ts";
+import { PoseModelError, poseLoadMessage, unpadLandmarks } from "./mediapipeRun.ts";
 import type { Pose } from "./pose.ts";
 
 const adult: BodyParams = {
@@ -1219,4 +1219,70 @@ describe("pose match improvements", () => {
     assert.ok(Math.abs(centre[0].x - 0.5) < 1e-9 && Math.abs(centre[0].y - 0.5) < 1e-9);
     assert.equal(mapped[0].visibility, 0.8);
   });
+
+  it("does not bend straight legs toward the camera when the photo's legs are a bit short", () => {
+    // Real photos often show the legs 10-25% shorter than the world landmarks
+    // say. Foreshortening alone would read that as thighs pointing at the camera.
+    const pts = figurePoints({});
+    const world = mpFromFigure(pts);
+    const hipY = (world[23].y + world[24].y) / 2;
+    for (const i of [25, 26, 27, 28, 29, 30, 31, 32]) world[i] = { ...world[i], y: hipY + (world[i].y - hipY) * 1.22 };
+    const solved = poseFromWorldLandmarks(world, {}, { landmarks: imageFromFigure(pts), aspect: 1 });
+    assert.ok(solved);
+    for (const side of ["L", "R"]) {
+      assert.ok(Math.abs(solved["upperLeg." + side]?.x ?? 0) < 12, `thigh ${side} pitch ${solved["upperLeg." + side]?.x}`);
+      assert.ok((solved["lowerLeg." + side]?.x ?? 0) < 12, `knee ${side} bend ${solved["lowerLeg." + side]?.x}`);
+    }
+  });
+
+  it("points at a blocking extension when the model download gets no answer", () => {
+    const blocked = poseLoadMessage(new PoseModelError("model", "download blocked or offline (NetworkError when attempting to fetch resource.)", true));
+    assert.match(blocked, /extension/);
+    assert.match(blocked, /storage\.googleapis\.com/);
+    assert.match(blocked, /www\.gstatic\.com/);
+    assert.match(blocked, /another browser/);
+    assert.match(blocked, /Details: download blocked or offline/);
+    const http = poseLoadMessage(new PoseModelError("model", "download failed (HTTP 503)"));
+    assert.match(http, /^Could not load the pose model\. Check the connection/);
+    assert.doesNotMatch(http, /extension/);
+    const crashed = poseLoadMessage(new PoseModelError("run", "the pose model stopped with an error (Aborted())"));
+    assert.match(crashed, /could not run in this browser/);
+    assert.doesNotMatch(crashed, /No person/);
+  });
+
+  it("keeps the wide stance of a real photo (real MediaPipe landmarks)", () => {
+    const aspect = WIDE_STANCE_ASPECT;
+    const solved = poseFromWorldLandmarks(WIDE_STANCE_WORLD, {}, {
+      landmarks: WIDE_STANCE_IMAGE,
+      aspect,
+      segments: layoutFigure(TEST_BODY, true),
+    });
+    assert.ok(solved);
+    const got = solvedPoints(solved);
+    // Photo points in view space (x right, y up), units of image height.
+    const img = (i: number) => ({ x: WIDE_STANCE_IMAGE[i].x * aspect, y: -WIDE_STANCE_IMAGE[i].y });
+    const fig = (i: number) => ({ x: got[i].x, y: got[i].y });
+    // Feet apart relative to leg height: the photo's A-shape must survive.
+    const spread = (q: (i: number) => { x: number; y: number }) =>
+      (q(27).x - q(28).x) / ((q(23).y + q(24).y) / 2 - (q(27).y + q(28).y) / 2);
+    const want = spread(img);
+    assert.ok(want > 0.35, `photo spread ${want}`);
+    assert.ok(Math.abs(spread(fig) - want) < 0.05, `feet spread ${spread(fig).toFixed(3)} vs photo ${want.toFixed(3)}`);
+    // Shins point the way the photo shows, seen from the front.
+    const ang = (q: (i: number) => { x: number; y: number }, a: number, b: number) =>
+      (Math.atan2(q(b).x - q(a).x, q(a).y - q(b).y) * 180) / Math.PI;
+    for (const [knee, ankle] of [[25, 27], [26, 28]]) {
+      const d = ang(fig, knee, ankle) - ang(img, knee, ankle);
+      assert.ok(Math.abs(d) < 4, `shin ${knee}-${ankle} off by ${d.toFixed(1)} deg`);
+    }
+    // The stepped-out left leg is splayed out to her left (screen right).
+    assert.ok(ang(fig, 23, 27) > 10, `left leg splay ${ang(fig, 23, 27).toFixed(1)}`);
+    // She faces the camera: no large pelvis turn, no deep knee bend.
+    assert.ok(Math.abs(solved.hips?.y ?? 0) < 12, `hips yaw ${solved.hips?.y}`);
+    for (const side of ["L", "R"]) assert.ok((solved["lowerLeg." + side]?.x ?? 0) < 35, `knee ${side} ${solved["lowerLeg." + side]?.x}`);
+    // Arms still match: right hand hangs at her side, left elbow sticks out.
+    assert.ok(got[16].y < got[24].y && got[16].x < got[12].x + 0.05, "right hand hangs at her side");
+    assert.ok(got[13].x > got[11].x, "left elbow out to the side");
+  });
+
 });

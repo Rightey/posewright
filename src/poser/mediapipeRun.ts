@@ -35,12 +35,40 @@ const WASM_BASES = [
 
 /** Load failure with the step that failed, so the panel can say what went wrong. */
 export class PoseModelError extends Error {
-  readonly step: "runtime" | "model" | "start";
-  constructor(step: "runtime" | "model" | "start", detail: string) {
+  readonly step: "runtime" | "model" | "start" | "run";
+  /** The request never got an answer: offline, or blocked by the browser or an extension. */
+  readonly blocked: boolean;
+  constructor(step: "runtime" | "model" | "start" | "run", detail: string, blocked = false) {
     super(detail);
     this.step = step;
+    this.blocked = blocked;
     this.name = "PoseModelError";
   }
+}
+
+const MODEL_HOST = new URL(MODEL_BASE).host;
+const RUNTIME_HOSTS = WASM_BASES.map((b) => new URL(b).host);
+
+/**
+ * The panel's message for a pose model that could not load. Plain Firefox and
+ * Chromium browsers download the model fine from a local file (file://), so a
+ * download that gets no answer at all is usually a script or privacy
+ * extension such as NoScript or an ad blocker, or no connection.
+ */
+export function poseLoadMessage(err: unknown): string {
+  const detail = err instanceof Error && err.message ? ` Details: ${err.message.slice(0, 300)}` : "";
+  const runtimeBlocked = err instanceof PoseModelError && err.step === "start" && /networkerror|failed to fetch|load|import|script/i.test(err.message);
+  if (err instanceof PoseModelError && (err.blocked || runtimeBlocked)) {
+    return (
+      "Could not download the pose model. If you are online, a browser extension (such as NoScript or an ad blocker) " +
+      `is probably blocking ${MODEL_HOST} or ${RUNTIME_HOSTS.join(" / ")}. Allow those sites for this page, or open Posewright in another browser.` +
+      detail
+    );
+  }
+  if (err instanceof PoseModelError && err.step === "run") {
+    return `The pose model could not run in this browser. Reload the page and try again, or open Posewright in another browser.${detail}`;
+  }
+  return `Could not load the pose model. Check the connection and try again.${detail}`;
 }
 
 function describe(err: unknown): string {
@@ -55,7 +83,7 @@ async function fetchBytes(url: string): Promise<Uint8Array> {
   try {
     response = await fetch(url, { mode: "cors", credentials: "omit" });
   } catch (err) {
-    throw new PoseModelError("model", `download blocked or offline (${describe(err)})`);
+    throw new PoseModelError("model", `download blocked or offline (${describe(err)})`, true);
   }
   if (!response.ok) throw new PoseModelError("model", `download failed (HTTP ${response.status})`);
   return new Uint8Array(await response.arrayBuffer());
@@ -106,10 +134,16 @@ function found(result: RawResult | null): boolean {
   return !!world && world.length >= 33 && !!flat && flat.length >= 33;
 }
 
+/** Detection calls made and how they failed, for the current detectPose call. */
+let runs = 0;
+let runErrors: string[] = [];
+
 function run(detect: Detect, image: PoseImage): RawResult | null {
+  runs++;
   try {
     return detect(image);
-  } catch {
+  } catch (err) {
+    runErrors.push(describe(err));
     return null;
   }
 }
@@ -163,6 +197,8 @@ export async function detectPose(image: PoseImage): Promise<PoseDetection | null
     throw err instanceof Error ? err : new PoseModelError("start", describe(err));
   }
 
+  runs = 0;
+  runErrors = [];
   let result = run(detect, image);
   if (!found(result)) result = paddedAttempt(detect, image);
   if (!found(result)) {
@@ -175,6 +211,13 @@ export async function detectPose(image: PoseImage): Promise<PoseDetection | null
     } catch {
       loadingHeavy = null;
     }
+  }
+  if (!found(result) && runs > 0 && runErrors.length === runs) {
+    // Every attempt crashed inside the runtime: that is not "no person found".
+    // Start fresh next time, since a crashed runtime stays broken.
+    loading = null;
+    loadingHeavy = null;
+    throw new PoseModelError("run", `the pose model stopped with an error (${runErrors[0]})`);
   }
   if (!found(result) || !result) return null;
 

@@ -40,7 +40,7 @@ import {
   type ReferenceSettings,
 } from "./reference.ts";
 import { poseFromWorldLandmarks } from "./poseMatch.ts";
-import { detectPose } from "./mediapipeRun.ts";
+import { detectPose, poseLoadMessage } from "./mediapipeRun.ts";
 import { clampParams, headLength } from "./proportions.ts";
 import {
   BODY_PRESETS,
@@ -855,8 +855,7 @@ export class PoserEngine {
       landmarks = await detectPose(image);
     } catch (err) {
       console.error("Posewright: pose model failed to load", err);
-      const detail = err instanceof Error && err.message ? ` Details: ${err.message.slice(0, 300)}` : "";
-      return `Could not load the pose model. Check the connection and try again.${detail}`;
+      return poseLoadMessage(err);
     }
     if (!landmarks) return "No person found. Photographs of real people work; drawings and anime usually do not.";
     this.camera.updateMatrixWorld();

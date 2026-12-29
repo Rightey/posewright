@@ -77,6 +77,9 @@ const L_FOOT = 31;
 const R_FOOT = 32;
 
 const SEEN = 0.35;
+/** Projected / expected bone length below which foreshortening starts to set depth, and where it fully does. */
+const FORE_START = 0.75;
+const FORE_FULL = 0.45;
 const DEG = 180 / Math.PI;
 const RAD = Math.PI / 180;
 
@@ -310,6 +313,30 @@ export function poseFromWorldLandmarks(
     return Math.sqrt(Math.max(0, full * full - p * p));
   };
 
+  // Depth for a segment from a to b. A single scale for the whole body cannot
+  // fit every bone: in a real photo the person's world bone lengths and the
+  // picture disagree by 10-25% (camera height, lens, loose clothes, where the
+  // model puts the hip joints). Read purely from foreshortening, that error
+  // turns a straight leg into a thigh pointing about 40 degrees toward the
+  // camera. So a bone that is only mildly shorter than expected takes its
+  // depth from the world landmarks, scaled by its own in-plane length; only a
+  // clearly foreshortened bone (well under 80% of its expected length) falls
+  // back to foreshortening, which also catches a world z that is too flat.
+  const depthSeg = (proj: number, a: Vector3, b: Vector3, len = wlen(a, b)) => {
+    const fore = depthOf(proj, len);
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dzw = Math.abs(b.z - a.z);
+    const planar = Math.hypot(dx, dy);
+    const full = len * scale;
+    let local = scale;
+    if (planar > 0.35 * len && proj > 1e-6) local = Math.min(scale * 1.3, Math.max(scale * 0.7, proj / planar));
+    const fromWorld = Math.min(full, dzw * local);
+    const r = full > 1e-9 ? proj / full : 1;
+    const t = Math.min(1, Math.max(0, (FORE_START - r) / (FORE_START - FORE_FULL)));
+    return fromWorld + (fore - fromWorld) * t;
+  };
+
   // ---- output helpers ----------------------------------------------------
   const locals = new Map<string, Quaternion>();
   const out: Partial<Pose> = {};
@@ -361,7 +388,7 @@ export function poseFromWorldLandmarks(
   const lateral = (a: number, b: number, width: number, wa: number, wb: number): Vector3 => {
     const dx = p2[a].x - p2[b].x;
     const dy = p2[a].y - p2[b].y;
-    const dz = depthOf(Math.hypot(dx, dy), width);
+    const dz = depthSeg(Math.hypot(dx, dy), w3[wb], w3[wa], width);
     const hint = w3[wa].z - w3[wb].z;
     const sign = Math.abs(hint) > 0.015 ? Math.sign(hint) : 1;
     return new Vector3(dx, dy, dz * sign);
@@ -381,7 +408,7 @@ export function poseFromWorldLandmarks(
     const shLat = lateral(L_SHOULDER, R_SHOULDER, wlen(w3[L_SHOULDER], w3[R_SHOULDER]), L_SHOULDER, R_SHOULDER);
     const hipLat = lateral(L_HIP, R_HIP, wlen(w3[L_HIP], w3[R_HIP]), L_HIP, R_HIP);
     const up = new Vector3(shMid.x - hipMid.x, shMid.y - hipMid.y, 0);
-    const tdz = depthOf(Math.hypot(up.x, up.y), wlen(wshMid, whipMid));
+    const tdz = depthSeg(Math.hypot(up.x, up.y), whipMid, wshMid);
     const hintUp = (w3[L_SHOULDER].z + w3[R_SHOULDER].z) / 2 - (w3[L_HIP].z + w3[R_HIP].z) / 2;
     up.z = tdz * (hintUp < -0.04 ? -1 : 1);
     if (up.lengthSq() < 1e-10) up.copy(UP);
@@ -520,6 +547,9 @@ export function poseFromWorldLandmarks(
     len2: number;
     rest: Vector3;
     pole: Vector3;
+    /** Root point to use instead of the landmark (the hip joint centre for legs). */
+    rootPt?: Pt;
+    rootWorld?: Vector3;
     frame: Quaternion;
     hingeLeftAxis: boolean;
   };
@@ -528,9 +558,10 @@ export function poseFromWorldLandmarks(
     const { root, midJoint, end } = spec;
     if (!vis(root) || !vis(end)) return;
     const haveMid = vis(midJoint);
-    const l1 = Math.max(1e-4, wlen(w3[root], w3[midJoint])) * scale;
-    const l2 = Math.max(1e-4, wlen(w3[midJoint], w3[end])) * scale;
-    const S = p2[root];
+    const wRoot = spec.rootWorld ?? w3[root];
+    let l1 = Math.max(1e-4, wlen(wRoot, w3[midJoint])) * scale;
+    let l2 = Math.max(1e-4, wlen(w3[midJoint], w3[end])) * scale;
+    const S = spec.rootPt ?? p2[root];
     const W = p2[end];
     const E = p2[midJoint];
 
@@ -538,10 +569,15 @@ export function poseFromWorldLandmarks(
     let dz1 = 0;
     let dz2 = 0;
     if (haveMid) {
-      dz1 = depthOf(d2(S, E), l1 / scale);
-      dz2 = depthOf(d2(E, W), l2 / scale);
+      dz1 = depthSeg(d2(S, E), wRoot, w3[midJoint]);
+      dz2 = depthSeg(d2(E, W), w3[midJoint], w3[end]);
+      // Solve with the lengths this photo shows, so the IK lands on the
+      // detected knee or elbow instead of bending to absorb a length mismatch.
+      // The figure keeps its own bone lengths; only directions are written.
+      l1 = Math.max(1e-4, Math.hypot(d2(S, E), dz1));
+      l2 = Math.max(1e-4, Math.hypot(d2(E, W), dz2));
     }
-    const straight = depthOf(d2(S, W), (l1 + l2) / scale);
+    const straight = haveMid ? 0 : depthSeg(d2(S, W), wRoot, w3[end], (l1 + l2) / scale);
 
     const poleAnat = spec.pole.clone().applyQuaternion(spec.frame);
     const fwdBody = FORWARD.clone().applyQuaternion(spec.frame);
@@ -569,8 +605,8 @@ export function poseFromWorldLandmarks(
       }
     }
 
-    const hintMid = haveMid ? w3[midJoint].z - w3[root].z : 0;
-    const hintEnd = w3[end].z - w3[root].z;
+    const hintMid = haveMid ? w3[midJoint].z - wRoot.z : 0;
+    const hintEnd = w3[end].z - wRoot.z;
 
     // Is the limb straight in the photo? Then a depth bend is unlikely.
     let straight2d = true;
@@ -612,7 +648,7 @@ export function poseFromWorldLandmarks(
       // Depth offset of the detected middle joint from the root-end line (world metres).
       let worldOffZ = 0;
       if (haveMid) {
-        const wr = w3[root], wm = w3[midJoint], we = w3[end];
+        const wr = wRoot, wm = w3[midJoint], we = w3[end];
         const line = we.clone().sub(wr);
         const off = wm.clone().sub(wr);
         if (line.lengthSq() > 1e-8) off.addScaledVector(line, -off.dot(line) / line.lengthSq());
@@ -667,8 +703,11 @@ export function poseFromWorldLandmarks(
       const off = best.e.clone().sub(s3);
       if (line.lengthSq() > 1e-10) off.addScaledVector(line, -off.dot(line) / line.lengthSq());
       const amt = off.length() / Math.max(1e-6, l1);
-      if (amt > 0.12) {
-        const blend = Math.min(1, (amt - 0.12) / 0.2);
+      // The solve lengths come from this candidate, so its middle joint is
+      // reachable as is: follow even a small detected bend (a knee slightly
+      // out to the side), not only a large one.
+      if (amt > 0.02) {
+        const blend = Math.min(1, (amt - 0.02) / 0.06);
         const anat = poleAnat.clone().normalize();
         const det = off.clone().normalize();
         // Only follow the detected bend when it does not point the opposite way from anatomy,
@@ -790,6 +829,15 @@ export function poseFromWorldLandmarks(
     return p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1;
   };
   const legSeen = (knee: number, ankle: number) => vis(knee) && vis(ankle) && inFrame(knee) && inFrame(ankle);
+  // MediaPipe puts its hip points on the outside of the hips, well wider than
+  // the hip joints the figure's thighs turn about. Measuring the thighs from
+  // those points loses most of a wide stance (the feet end up close together),
+  // so pull them in to the figure's own hip width, keeping the knees and ankles
+  // where the photo has them.
+  const hipW = wlen(w3[L_HIP], w3[R_HIP]);
+  const hipK = hipW > 1e-4 ? Math.min(1, Math.max(0.45, L.hipWidth / hipW)) : 1;
+  const hipJoint2D = (i: number): Pt => ({ x: hipMid.x + (p2[i].x - hipMid.x) * hipK, y: hipMid.y + (p2[i].y - hipMid.y) * hipK });
+  const hipJointW = (i: number) => whipMid.clone().lerp(w3[i], hipK);
   if (hipsSeen) {
     for (const side of ["L", "R"] as const) {
       const knee = side === "L" ? L_KNEE : R_KNEE;
@@ -799,6 +847,8 @@ export function poseFromWorldLandmarks(
       solveLimb({
         side,
         root: side === "L" ? L_HIP : R_HIP,
+        rootPt: hipJoint2D(side === "L" ? L_HIP : R_HIP),
+        rootWorld: hipJointW(side === "L" ? L_HIP : R_HIP),
         midJoint: knee,
         end: ankle,
         upperName: "upperLeg." + side,
