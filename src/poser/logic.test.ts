@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { PerspectiveCamera, Raycaster, Vector3 } from "three";
 import { FigureView, fitDepthRange } from "./figure.ts";
 import { FACE_GROUPS, FACE_MIRROR, applyFaceOffset, emptyFaceOffsets, faceLandmarks, faceWeights, posedLandmarks, shapedLandmarks } from "./face.ts";
-import { fabrik, solveElbow } from "./ik.ts";
+import { bendPole, fabrik, solveElbow } from "./ik.ts";
 import { flattenKeys, openPoseJson, type PersonPose } from "./openpose.ts";
 import { animaOutline, animaStrokePx } from "./outline.ts";
 import { embedPngText, encodePngRGB, linearRgbToSrgb, readPngText, SCENE_PNG_KEY } from "./png.ts";
@@ -1547,3 +1547,153 @@ describe("imported glTF / GLB props", () => {
   });
 });
 
+
+describe("IK enable, toggle and presets", () => {
+  type View = InstanceType<typeof FigureView>;
+  const bonesOf = (v: View) => (v as unknown as { bones: Map<string, { getWorldPosition(p: Vector3): Vector3 }> }).bones;
+  const joints = (v: View) => {
+    const out = new Map<string, Vector3>();
+    for (const [name, bone] of bonesOf(v)) out.set(name, bone.getWorldPosition(new Vector3()));
+    return out;
+  };
+  const maxDrift = (a: Map<string, Vector3>, b: Map<string, Vector3>) => {
+    let max = 0;
+    let who = "";
+    for (const [name, p] of a) {
+      const d = p.distanceTo(b.get(name)!);
+      if (d > max) {
+        max = d;
+        who = name;
+      }
+    }
+    return { max, who };
+  };
+  // Mirrors PoserEngine.setIk.
+  const setIk = (v: View, on: boolean, limits = true) => {
+    if (v.data.ik === on) return;
+    if (on) v.syncIkTargets(limits);
+    else {
+      v.updateSkeleton(limits, null);
+      v.bakePose(limits);
+    }
+    v.data.ik = on;
+    v.updateSkeleton(limits, null);
+  };
+  const placed = (id: string) => {
+    const data = makeFigure(1, id);
+    data.position = { x: 0.7, y: 0.1, z: -1.2 };
+    data.rotation = { x: 0, y: 35, z: 0 };
+    data.rotationY = 35;
+    data.scale = 1.15;
+    return new FigureView(data);
+  };
+
+  it("turning IK on does not move any joint, for every pose preset", () => {
+    for (const id of ["adult-f", "adult-m", "child"]) {
+      for (const preset of POSE_PRESETS) {
+        const v = placed(id);
+        v.data.pose = clone(preset.pose) as Pose;
+        v.updateSkeleton(true, null);
+        const before = joints(v);
+        setIk(v, true);
+        const d = maxDrift(before, joints(v));
+        assert.ok(d.max < 1e-5, id + " " + preset.id + " moved " + d.who + " by " + d.max);
+      }
+    }
+  });
+
+  it("toggling IK and FK twenty times leaves the pose unchanged", () => {
+    for (const preset of POSE_PRESETS) {
+      for (const limits of [true, false]) {
+        const v = placed("adult-m");
+        v.data.pose = clone(preset.pose) as Pose;
+        v.updateSkeleton(limits, null);
+        const before = joints(v);
+        for (let i = 0; i < 20; i++) {
+          setIk(v, true, limits);
+          setIk(v, false, limits);
+        }
+        const d = maxDrift(before, joints(v));
+        assert.ok(d.max < 1e-4, preset.id + " limits " + limits + " drifted " + d.who + " by " + d.max);
+      }
+    }
+  });
+
+  it("a pose preset applied while IK is on gives exactly that pose", () => {
+    const run = POSE_PRESETS.find((p) => p.id === "run")!;
+    for (const preset of POSE_PRESETS) {
+      if (preset.plant || preset.rotation) continue;
+      const ref = placed("adult-f");
+      ref.data.pose = clone(preset.pose) as Pose;
+      ref.updateSkeleton(true, null);
+      const want = joints(ref);
+
+      const v = placed("adult-f");
+      v.data.pose = clone(run.pose) as Pose;
+      v.updateSkeleton(true, null);
+      setIk(v, true);
+      // Mirrors PoserEngine.applyPosePreset with IK on.
+      v.data.pose = clone(preset.pose) as Pose;
+      v.data.pelvisOffset = { x: 0, y: 0, z: 0 };
+      v.syncIkTargets(true);
+      assert.equal(v.data.ik, true);
+      const d = maxDrift(want, joints(v));
+      assert.ok(d.max < 1e-5, preset.id + " off by " + d.max + " at " + d.who);
+      // And turning IK off afterwards keeps it.
+      setIk(v, false);
+      const d2 = maxDrift(want, joints(v));
+      assert.ok(d2.max < 1e-4, preset.id + " after FK off by " + d2.max + " at " + d2.who);
+    }
+  });
+
+  it("a stale target pulls the limb, which is why presets must re-sync", () => {
+    const v = placed("adult-f");
+    v.updateSkeleton(true, null);
+    setIk(v, true);
+    const before = joints(v);
+    v.data.pose = clone(POSE_PRESETS.find((p) => p.id === "sit")!.pose) as Pose;
+    v.updateSkeleton(true, null);
+    // Without a re-sync the feet are still held at the standing targets.
+    const foot = joints(v).get("foot.L")!;
+    assert.ok(foot.distanceTo(before.get("foot.L")!) < 1e-3);
+  });
+
+  it("dragging a hand target still reaches it and the elbow moves smoothly", () => {
+    const v = new FigureView(makeFigure(1, "adult-m"));
+    v.data.pose = {};
+    v.updateSkeleton(true, null);
+    setIk(v, true);
+    const start = { ...v.data.ikTargets.handL };
+    let lastElbow: Vector3 | null = null;
+    for (let i = 1; i <= 20; i++) {
+      const k = i / 20;
+      // Pull the hand in toward the chest and forward: the arm must bend.
+      v.data.ikTargets.handL = { x: start.x - 0.35 * k, y: start.y + 0.25 * k, z: start.z + 0.25 * k };
+      v.updateSkeleton(true, null);
+      const j = joints(v);
+      const hand = j.get("hand.L")!;
+      const want = new Vector3(v.data.ikTargets.handL.x, v.data.ikTargets.handL.y, v.data.ikTargets.handL.z);
+      assert.ok(hand.distanceTo(want) < 2e-3, "hand misses target by " + hand.distanceTo(want));
+      const elbow = j.get("lowerArm.L")!;
+      if (lastElbow) assert.ok(elbow.distanceTo(lastElbow) < 0.05, "elbow jumped " + elbow.distanceTo(lastElbow));
+      lastElbow = elbow;
+    }
+    // A straight arm pulled in bends with the elbow behind (figure -Z).
+    const shoulder = joints(v).get("upperArm.L")!;
+    const hand = joints(v).get("hand.L")!;
+    const mid = shoulder.clone().add(hand).multiplyScalar(0.5);
+    assert.ok(lastElbow!.z < mid.z, "elbow should point back");
+  });
+
+  it("bendPole keeps a bent limb's direction and defaults for a straight one", () => {
+    const root = new Vector3(0, 0, 0);
+    const end = new Vector3(0, -0.5, 0);
+    const def = new Vector3(0, -0.1, -1);
+    const bent = bendPole(root, end, new Vector3(0.1, -0.25, 0), end, def, 0.3);
+    assert.ok(bent.x > 0.29 && Math.abs(bent.z) < 1e-9, "bent keeps +X side");
+    const straight = bendPole(root, end, new Vector3(0, -0.25, 0), end, def, 0.3);
+    assert.ok(straight.distanceTo(def) < 1e-12, "straight uses the default pole");
+    const mid = solveElbow(root, new Vector3(0, -0.6, 0), 0.3, 0.3, def, new Vector3());
+    assert.ok(mid.distanceTo(new Vector3(0, -0.3, 0)) < 1e-9, "full reach is straight, not nudged");
+  });
+});

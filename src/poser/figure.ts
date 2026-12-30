@@ -528,6 +528,21 @@ export class FigureView {
     }
   }
 
+  /**
+   * Re-sync IK targets to the stored (FK) pose without letting the solver run
+   * first, so a newly applied pose is not pulled back toward the old targets.
+   * Leaves the IK flag as it was. With targets at the FK effectors, the next
+   * solve reproduces the stored pose.
+   */
+  syncIkTargets(jointLimits: boolean) {
+    const ik = this.data.ik;
+    this.data.ik = false;
+    this.updateSkeleton(jointLimits, null);
+    this.captureTargets();
+    this.data.ik = ik;
+    this.updateSkeleton(jointLimits, null);
+  }
+
   /** Sample current joint positions into IK targets so enabling IK does not pop. */
   captureTargets() {
     const localOf = (boneName: string): Vec3 => {

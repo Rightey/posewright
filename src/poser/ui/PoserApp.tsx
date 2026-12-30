@@ -908,11 +908,21 @@ function PosePanel({
         Ground grid
       </label>
       <div className="flex gap-2">
-        <button type="button" title="Copy the left side onto the right" className={btn()} onClick={() => engine.mirror("L2R")}>
-          Mirror L → R
+        <button
+          type="button"
+          title="Copy the figure's own left side onto its right. When the figure faces you, its left is on your right."
+          className={btn()}
+          onClick={() => engine.mirror("L2R")}
+        >
+          Figure's left → right
         </button>
-        <button type="button" title="Copy the right side onto the left" className={btn()} onClick={() => engine.mirror("R2L")}>
-          Mirror R → L
+        <button
+          type="button"
+          title="Copy the figure's own right side onto its left. When the figure faces you, its right is on your left."
+          className={btn()}
+          onClick={() => engine.mirror("R2L")}
+        >
+          Figure's right → left
         </button>
       </div>
       <div>

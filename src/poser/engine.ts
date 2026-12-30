@@ -945,8 +945,17 @@ export class PoserEngine {
     const fig = this.state.figures.find((f) => f.id === id);
     if (!preset || !fig) return;
     this.pushHistory();
+    const view = this.views.find((v) => v.data.id === id);
+    // With IK on, keep the pose that is on screen: bake it, rebuild with the
+    // new proportions, then move the targets onto the new body. Otherwise the
+    // solver would stretch the new limbs toward targets set for the old body.
+    if (view?.data.ik) {
+      view.updateSkeleton(this.state.jointLimits, null);
+      view.bakePose(this.state.jointLimits);
+    }
     fig.params = { ...preset.params };
-    this.views.find((v) => v.data.id === id)?.rebuild(true);
+    view?.rebuild(true);
+    if (view?.data.ik) view.syncIkTargets(this.state.jointLimits);
     this.touch();
   }
 
@@ -955,6 +964,11 @@ export class PoserEngine {
     const preset = POSE_PRESETS.find((p) => p.id === poseId);
     if (!view || !preset) return;
     this.pushHistory();
+    // Place the preset with IK out of the way. If the solver ran here it would
+    // pull the new pose back toward the old targets (and the floor placement
+    // would measure that mangled pose). Targets are re-synced at the end.
+    const ik = view.data.ik;
+    view.data.ik = false;
     const prev = view.data.rotation ?? { x: 0, y: view.data.rotationY, z: 0 };
     const tipped = Math.abs(prev.x) > 1 || Math.abs(prev.z) > 1;
     view.data.rotation = { x: preset.rotation?.x ?? 0, y: prev.y, z: preset.rotation?.z ?? 0 };
@@ -967,8 +981,8 @@ export class PoserEngine {
       const low = preset.plant ? view.surfaceMinY() : view.soleY();
       if (Number.isFinite(low)) view.data.position.y -= low;
     }
-    view.updateSkeleton(false, null);
-    view.captureTargets();
+    view.data.ik = ik;
+    view.syncIkTargets(this.state.jointLimits);
     this.touch();
   }
 
@@ -1002,21 +1016,20 @@ export class PoserEngine {
       view.bakePose(this.state.jointLimits);
     }
     view.data.pose = mirrorPose(view.data.pose, direction);
-    const ik = view.data.ik;
-    view.data.ik = false;
-    view.updateSkeleton(this.state.jointLimits, null);
-    view.captureTargets();
-    view.data.ik = ik;
+    view.syncIkTargets(this.state.jointLimits);
     this.touch();
   }
 
   setIk(on: boolean) {
     const view = this.selected();
     if (!view) return;
+    // Clicking IK while it is already on used to recapture targets from the
+    // stale FK pose and snap the figure back to it. Nothing to do here.
+    if (view.data.ik === on) return;
     this.pushHistory();
     if (on) {
-      view.updateSkeleton(this.state.jointLimits, null);
-      view.captureTargets();
+      // Targets come from the pose on screen, so the first solve is a no-op.
+      view.syncIkTargets(this.state.jointLimits);
     } else {
       view.updateSkeleton(this.state.jointLimits, null);
       view.bakePose(this.state.jointLimits);
