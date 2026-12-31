@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { PerspectiveCamera, Raycaster, Vector3 } from "three";
 import { FigureView, fitDepthRange } from "./figure.ts";
 import { FACE_GROUPS, FACE_MIRROR, applyFaceOffset, emptyFaceOffsets, faceLandmarks, faceWeights, posedLandmarks, shapedLandmarks } from "./face.ts";
-import { fabrik, solveElbow } from "./ik.ts";
+import { bendPole, fabrik, solveElbow } from "./ik.ts";
 import { flattenKeys, openPoseJson, type PersonPose } from "./openpose.ts";
 import { animaOutline, animaStrokePx } from "./outline.ts";
 import { embedPngText, encodePngRGB, linearRgbToSrgb, readPngText, SCENE_PNG_KEY } from "./png.ts";
@@ -19,6 +19,15 @@ import { clampReference, defaultReference, normalizeReference, referenceRect } f
 import type { BodyParams } from "./types.ts";
 import { encodeZip } from "./zip.ts";
 import { poseFromWorldLandmarks, type MpLandmark } from "./poseMatch.ts";
+import { posedJoints, mpFromFigure, imageFromFigure, TEST_BODY, WIDE_STANCE_ASPECT, WIDE_STANCE_IMAGE, WIDE_STANCE_WORLD, PUNCH_ASPECT, PUNCH_IMAGE, PUNCH_WORLD, PUNCH_FIST_IMAGE, type Fig } from "./poseMatchFixture.ts";
+import { detectionQuality, isConfident, pickDetection, uncropLandmarks } from "./poseQuality.ts";
+import { PoseModelError, poseLoadMessage, unpadLandmarks } from "./mediapipeRun.ts";
+import type { Pose } from "./pose.ts";
+import { Box3 } from "three";
+import { compactGlb, countTriangles, loadSavedModels, mergePieces, MODEL_TRIANGLE_LIMIT, ModelImportError, modelNameFromFile, normalizeModel, prepareModel, readGltf, savedModels, type ModelAsset } from "./model.ts";
+import { awkwardChairGlb, buildBoxModel, chairParts, heavyGridGlb } from "./modelFixture.ts";
+import { loadModelGeometry, PropView } from "./prop.ts";
+import { historySnapshot, makeModelProp } from "./state.ts";
 
 const adult: BodyParams = {
   sex: 1,
@@ -189,6 +198,8 @@ describe("realistic default proportions", () => {
       [typical(0, 25), 0.505, 0.53, 0.49],
       [typical(1, 25), 0.505, 0.53, 0.49],
       [preset("adult-f"), 0.505, 0.53, 0.49],
+      [preset("thin-f"), 0.505, 0.53, 0.49],
+      [preset("average-m"), 0.505, 0.53, 0.49],
     ];
     for (const [params, hipLo, hipHi, crotchHi] of cases) {
       const segs = layoutFigure(params);
@@ -945,5 +956,744 @@ describe("pose match", () => {
     const pose = poseFromWorldLandmarks(lm);
     assert.ok(pose);
     assert.ok((pose["lowerArm.L"]?.y ?? 0) < -20, `elbow y ${pose["lowerArm.L"]?.y}`);
+  });
+});
+
+describe("pose match improvements", () => {
+  const IDX: Record<number, string> = {
+    11: "upperArm.L", 13: "lowerArm.L", 15: "hand.L",
+    12: "upperArm.R", 14: "lowerArm.R", 16: "hand.R",
+    23: "upperLeg.L", 25: "lowerLeg.L", 27: "foot.L",
+    24: "upperLeg.R", 26: "lowerLeg.R", 28: "foot.R",
+    31: "foot.L.tail", 32: "foot.R.tail",
+  };
+  const BODY_KEYS = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28];
+
+  /** MediaPipe-style points of a posed figure, with simple head landmarks. */
+  const figurePoints = (pose: Pose): Record<number, Fig> => {
+    const j = posedJoints(pose);
+    const out: Record<number, Fig> = {};
+    for (const [k, name] of Object.entries(IDX)) {
+      const p = j[name];
+      out[Number(k)] = { x: p.x, y: p.y, z: p.z };
+    }
+    const mid = j["upperArm.L"].clone().add(j["upperArm.R"]).multiplyScalar(0.5);
+    out[7] = { x: mid.x + 0.075, y: mid.y + 0.2, z: mid.z };
+    out[8] = { x: mid.x - 0.075, y: mid.y + 0.2, z: mid.z };
+    out[0] = { x: mid.x, y: mid.y + 0.19, z: mid.z + 0.1 };
+    out[2] = { x: mid.x + 0.03, y: mid.y + 0.22, z: mid.z + 0.08 };
+    out[5] = { x: mid.x - 0.03, y: mid.y + 0.22, z: mid.z + 0.08 };
+    for (const [side, , pinky, index] of [["L", 15, 17, 19], ["R", 16, 18, 20]] as const) {
+      const w = j["hand." + side];
+      const d = j["hand." + side + ".tail"].clone().sub(w);
+      out[index] = { x: w.x + d.x * 1.6, y: w.y + d.y * 1.6, z: w.z + d.z * 1.6 };
+      out[pinky] = { x: w.x + d.x * 1.5, y: w.y + d.y * 1.5, z: w.z + d.z * 1.5 };
+    }
+    return out;
+  };
+
+  const solvedPoints = (solved: Partial<Pose>, previous: Pose = {}) => figurePoints({ ...previous, ...solved } as Pose);
+
+  /** Mean distance in the picture plane (figure x, y) between two sets of joints, metres. */
+  const planeError = (a: Record<number, Fig>, b: Record<number, Fig>, keys = BODY_KEYS) => {
+    let sum = 0;
+    for (const k of keys) sum += Math.hypot(a[k].x - b[k].x, a[k].y - b[k].y);
+    return sum / keys.length;
+  };
+
+  const perspectiveCamera = (aspect: number) => {
+    const cam = new PerspectiveCamera(40, aspect, 0.05, 80);
+    cam.position.set(0.3, 1.3, 4.2);
+    cam.lookAt(0, 1.0, 0);
+    cam.updateMatrixWorld(true);
+    return cam;
+  };
+  const perspectiveImage = (pts: Record<number, Fig>, cam: PerspectiveCamera): MpLandmark[] => {
+    const lm: MpLandmark[] = Array.from({ length: 33 }, () => ({ x: 0.5, y: 0.5, z: 0, visibility: 0 }));
+    for (const [k, p] of Object.entries(pts)) {
+      const v = new Vector3(p.x, p.y, p.z).project(cam);
+      lm[Number(k)] = { x: (v.x + 1) / 2, y: (1 - v.y) / 2, z: v.z, visibility: 1 };
+    }
+    return lm;
+  };
+  const cameraOptions = (cam: PerspectiveCamera) => {
+    const right = new Vector3();
+    const up = new Vector3();
+    const back = new Vector3();
+    cam.matrixWorld.extractBasis(right, up, back);
+    return {
+      fov: cam.fov,
+      right: { x: right.x, y: right.y, z: right.z },
+      up: { x: up.x, y: up.y, z: up.z },
+      forward: { x: -back.x, y: -back.y, z: -back.z },
+    };
+  };
+
+  const bentElbow: Pose = {
+    "upperArm.L": { x: 0, y: 0, z: -70 }, "lowerArm.L": { x: 0, y: -80, z: 0 },
+    "upperArm.R": { x: 0, y: 0, z: 70 }, "lowerArm.R": { x: 0, y: 80, z: 0 },
+  };
+  const asym: Pose = {
+    "upperArm.L": { x: 0, y: -60, z: -20 }, "lowerArm.L": { x: 0, y: -50, z: 0 },
+    "upperArm.R": { x: 0, y: 0, z: 80 },
+  };
+
+  it("matches synthetic perspective projections of known poses", () => {
+    const aspect = 0.75;
+    const cam = perspectiveCamera(aspect);
+    const poses: Record<string, Pose> = {
+      rest: {},
+      bentElbow,
+      asym,
+      reach: { "upperArm.L": { x: 0, y: -85, z: 0 }, "upperArm.R": { x: 0, y: 85, z: 0 } },
+      knee: { "upperLeg.L": { x: -40, y: 0, z: 0 }, "lowerLeg.L": { x: 70, y: 0, z: 0 } },
+      wave: {
+        "upperArm.L": { x: 0, y: 0, z: 60 }, "lowerArm.L": { x: 0, y: -90, z: 0 },
+        "upperLeg.R": { x: -30, y: 0, z: 0 }, "lowerLeg.R": { x: 50, y: 0, z: 0 },
+      },
+      turn: { hips: { x: 0, y: 45, z: 0 }, "upperArm.R": { x: 0, y: 0, z: 60 } },
+    };
+    for (const [name, truth] of Object.entries(poses)) {
+      const pts = figurePoints(truth);
+      const image = perspectiveImage(pts, cam);
+      const solved = poseFromWorldLandmarks(mpFromFigure(pts), {}, {
+        landmarks: image,
+        aspect,
+        camera: cameraOptions(cam),
+        segments: layoutFigure(TEST_BODY, true),
+      });
+      assert.ok(solved, name);
+      const projected = perspectiveImage(solvedPoints(solved), cam);
+      let sum = 0;
+      for (const k of BODY_KEYS) sum += Math.hypot(projected[k].x - image[k].x, projected[k].y - image[k].y);
+      const err = sum / BODY_KEYS.length;
+      assert.ok(err < 0.02, `${name} mean projected error ${err.toFixed(4)}`);
+    }
+  });
+
+  it("keeps a forward-reaching arm forward when world z has the wrong sign", () => {
+    const truth: Pose = { "upperArm.L": { x: 0, y: -85, z: 0 }, "upperArm.R": { x: 0, y: 85, z: 0 } };
+    const pts = figurePoints(truth);
+    const world = mpFromFigure(pts);
+    for (const i of [13, 15, 14, 16]) world[i] = { ...world[i], z: -world[i].z };
+    const solved = poseFromWorldLandmarks(world, {}, { landmarks: imageFromFigure(pts), aspect: 1 });
+    assert.ok(solved);
+    const got = solvedPoints(solved);
+    for (const k of [13, 15, 14, 16]) assert.ok(got[k].z > 0.2, `joint ${k} z ${got[k].z}`);
+    assert.ok(planeError(got, pts) < 0.03, `plane error ${planeError(got, pts)}`);
+  });
+
+  it("does not snap the upper arm across the chest for a slight backward elbow bend", () => {
+    for (const back of [5, 10, 15]) {
+      const truth: Pose = { "upperArm.L": { x: 0, y: 0, z: -60 }, "lowerArm.L": { x: 0, y: back, z: 0 } };
+      const pts = figurePoints(truth);
+      const solved = poseFromWorldLandmarks(mpFromFigure(pts), {}, { landmarks: imageFromFigure(pts), aspect: 1 });
+      assert.ok(solved, `back ${back}`);
+      const upper = solved["upperArm.L"];
+      assert.ok(upper, `upper arm back ${back}`);
+      assert.ok(Math.abs(upper.x) < 90, `back ${back} upperArm x ${upper.x}`);
+      assert.ok(Math.abs(upper.y) < 90, `back ${back} upperArm y ${upper.y}`);
+      const got = solvedPoints(solved);
+      // The wrist stays on the figure's left side, not swung across the chest.
+      assert.ok(got[15].x > 0.2, `back ${back} wrist x ${got[15].x}`);
+    }
+  });
+
+  it("turns the hips for a 45 degree torso turn and a back view", () => {
+    const turned = figurePoints({ hips: { x: 0, y: 45, z: 0 } });
+    const t = poseFromWorldLandmarks(mpFromFigure(turned), {}, { landmarks: imageFromFigure(turned), aspect: 1 });
+    assert.ok(t);
+    assert.ok(Math.abs((t.hips?.y ?? 0) - 45) < 8, `turn hips y ${t.hips?.y}`);
+
+    const back = figurePoints({ hips: { x: 0, y: 180, z: 0 } });
+    const b = poseFromWorldLandmarks(mpFromFigure(back), {}, { landmarks: imageFromFigure(back), aspect: 1 });
+    assert.ok(b);
+    assert.ok(Math.abs(Math.abs(b.hips?.y ?? 0) - 180) < 8, `back hips y ${b.hips?.y}`);
+  });
+
+  it("replaces a non-zero previous hips rotation", () => {
+    const pts = figurePoints({});
+    const previous: Pose = { hips: { x: 0, y: 40, z: 0 } };
+    const solved = poseFromWorldLandmarks(mpFromFigure(pts), previous, { landmarks: imageFromFigure(pts), aspect: 1 });
+    assert.ok(solved);
+    assert.ok(solved.hips, "hips written");
+    assert.ok(Math.abs(solved.hips.y) < 5, `hips y ${solved.hips.y}`);
+  });
+
+  it("mirrors a flipped overlay without turning the figure around", () => {
+    const pts = figurePoints(asym);
+    const world = mpFromFigure(pts);
+    const image = imageFromFigure(pts);
+    const plain = poseFromWorldLandmarks(world, {}, { landmarks: image, aspect: 1 });
+    const flipped = poseFromWorldLandmarks(world, {}, { landmarks: image, aspect: 1, flipX: true });
+    assert.ok(plain && flipped);
+    assert.ok(Math.abs(flipped.hips?.y ?? 0) < 10, `flipped hips y ${flipped.hips?.y}`);
+    const a = solvedPoints(plain);
+    const f = solvedPoints(flipped);
+    // The flipped result is the plain result mirrored in x with left and right swapped.
+    const swap: Record<number, number> = { 11: 12, 12: 11, 13: 14, 14: 13, 15: 16, 16: 15, 23: 24, 24: 23, 25: 26, 26: 25, 27: 28, 28: 27 };
+    let sum = 0;
+    for (const k of BODY_KEYS) {
+      const m = swap[k];
+      sum += Math.hypot(f[k].x + a[m].x, f[k].y - a[m].y);
+    }
+    const err = sum / BODY_KEYS.length;
+    assert.ok(err < 0.02, `mirror error ${err.toFixed(4)}`);
+  });
+
+  it("leaves the legs alone in a waist-up photo", () => {
+    const pts = figurePoints({ "upperArm.L": { x: 0, y: 0, z: -40 } });
+    const image = imageFromFigure(pts, 1, 0.9);
+    for (const i of [25, 26, 27, 28, 29, 30, 31, 32]) {
+      image[i] = { ...image[i], y: 1.15, visibility: 0.1 };
+    }
+    const previous: Pose = { "upperLeg.L": { x: -20, y: 0, z: 0 }, "lowerLeg.R": { x: 30, y: 0, z: 0 } };
+    const solved = poseFromWorldLandmarks(mpFromFigure(pts), previous, { landmarks: image, aspect: 1 });
+    assert.ok(solved);
+    assert.ok(solved["upperArm.L"]);
+    for (const name of ["upperLeg.L", "lowerLeg.L", "foot.L", "upperLeg.R", "lowerLeg.R", "foot.R"]) {
+      assert.equal(solved[name], undefined, name);
+    }
+  });
+
+  it("never writes fingers or toes", () => {
+    const pts = figurePoints(bentElbow);
+    const previous: Pose = { "index1.L": { x: 10, y: 0, z: 0 }, "thumb1.R": { x: 5, y: 5, z: 0 } };
+    const solved = poseFromWorldLandmarks(mpFromFigure(pts), previous, { landmarks: imageFromFigure(pts), aspect: 1 });
+    assert.ok(solved);
+    for (const name of Object.keys(solved)) {
+      assert.ok(!/^(thumb|index|middle|ring|pinky|hallux|second|third|fourth|fifth)/.test(name), name);
+    }
+  });
+
+  it("matches a real-photo-like landmark set", () => {
+    // A person standing at a slight angle, left forearm raised, right arm down,
+    // right knee bent: projected with a portrait camera, then given the kind of
+    // imperfect visibility scores and noisy world depth MediaPipe returns.
+    const truth: Pose = {
+      hips: { x: 0, y: 15, z: 0 },
+      "upperArm.L": { x: 0, y: 0, z: -35 }, "lowerArm.L": { x: 0, y: -100, z: 0 },
+      "upperArm.R": { x: 0, y: 0, z: 75 },
+      "upperLeg.R": { x: -25, y: 0, z: 0 }, "lowerLeg.R": { x: 45, y: 0, z: 0 },
+    };
+    const aspect = 0.75;
+    const cam = perspectiveCamera(aspect);
+    const pts = figurePoints(truth);
+    const image = perspectiveImage(pts, cam);
+    const jitter = [0.004, -0.003, 0.002, -0.005, 0.003, -0.002, 0.005, -0.004];
+    image.forEach((p, i) => {
+      if ((p.visibility ?? 0) === 0) return;
+      p.x += jitter[i % jitter.length];
+      p.y += jitter[(i + 3) % jitter.length];
+      p.visibility = 0.72 + 0.25 * ((i % 5) / 4);
+    });
+    const world = mpFromFigure(pts);
+    // World depth is unreliable: squash it and flip the sign on the left arm.
+    world.forEach((p, i) => {
+      p.z *= 0.6;
+      p.visibility = image[i].visibility;
+    });
+    for (const i of [13, 15]) world[i].z = -world[i].z;
+
+    const solved = poseFromWorldLandmarks(world, {}, {
+      landmarks: image,
+      aspect,
+      camera: cameraOptions(cam),
+      segments: layoutFigure(TEST_BODY, true),
+    });
+    assert.ok(solved);
+    for (const name of Object.keys(solved)) {
+      const e = solved[name]!;
+      assert.ok(Number.isFinite(e.x) && Number.isFinite(e.y) && Number.isFinite(e.z), name);
+      assert.ok(!/^(thumb|index|middle|ring|pinky|hallux|second|third|fourth|fifth)/.test(name), name);
+    }
+    assert.ok(Math.abs((solved.hips?.y ?? 0) - 15) < 35, `hips y ${solved.hips?.y}`);
+    const projected = perspectiveImage(solvedPoints(solved), cam);
+    let sum = 0;
+    for (const k of BODY_KEYS) sum += Math.hypot(projected[k].x - image[k].x, projected[k].y - image[k].y);
+    const err = sum / BODY_KEYS.length;
+    assert.ok(err < 0.03, `real-photo-like projected error ${err.toFixed(4)}`);
+    // The raised left forearm stays in front of the body, not flipped behind.
+    const got = solvedPoints(solved);
+    assert.ok(got[15].z > got[13].z - 0.05, `left wrist z ${got[15].z} elbow z ${got[13].z}`);
+  });
+
+  it("maps padded detections back into the original image", () => {
+    const pad = 0.5;
+    const mapped = unpadLandmarks([{ x: 0.25, y: 0.75, z: 0.1, visibility: 0.8 }], pad);
+    assert.ok(Math.abs(mapped[0].x - 0) < 1e-9, `x ${mapped[0].x}`);
+    assert.ok(Math.abs(mapped[0].y - 1) < 1e-9, `y ${mapped[0].y}`);
+    const centre = unpadLandmarks([{ x: 0.5, y: 0.5, z: 0 }], pad);
+    assert.ok(Math.abs(centre[0].x - 0.5) < 1e-9 && Math.abs(centre[0].y - 0.5) < 1e-9);
+    assert.equal(mapped[0].visibility, 0.8);
+  });
+
+  it("does not bend straight legs toward the camera when the photo's legs are a bit short", () => {
+    // Real photos often show the legs 10-25% shorter than the world landmarks
+    // say. Foreshortening alone would read that as thighs pointing at the camera.
+    const pts = figurePoints({});
+    const world = mpFromFigure(pts);
+    const hipY = (world[23].y + world[24].y) / 2;
+    for (const i of [25, 26, 27, 28, 29, 30, 31, 32]) world[i] = { ...world[i], y: hipY + (world[i].y - hipY) * 1.22 };
+    const solved = poseFromWorldLandmarks(world, {}, { landmarks: imageFromFigure(pts), aspect: 1 });
+    assert.ok(solved);
+    for (const side of ["L", "R"]) {
+      assert.ok(Math.abs(solved["upperLeg." + side]?.x ?? 0) < 12, `thigh ${side} pitch ${solved["upperLeg." + side]?.x}`);
+      assert.ok((solved["lowerLeg." + side]?.x ?? 0) < 12, `knee ${side} bend ${solved["lowerLeg." + side]?.x}`);
+    }
+  });
+
+  it("points at a blocking extension when the model download gets no answer", () => {
+    const blocked = poseLoadMessage(new PoseModelError("model", "download blocked or offline (NetworkError when attempting to fetch resource.)", true));
+    assert.match(blocked, /extension/);
+    assert.match(blocked, /storage\.googleapis\.com/);
+    assert.match(blocked, /www\.gstatic\.com/);
+    assert.match(blocked, /another browser/);
+    assert.match(blocked, /Details: download blocked or offline/);
+    const http = poseLoadMessage(new PoseModelError("model", "download failed (HTTP 503)"));
+    assert.match(http, /^Could not load the pose model\. Check the connection/);
+    assert.doesNotMatch(http, /extension/);
+    const crashed = poseLoadMessage(new PoseModelError("run", "the pose model stopped with an error (Aborted())"));
+    assert.match(crashed, /could not run in this browser/);
+    assert.doesNotMatch(crashed, /No person/);
+  });
+
+  it("keeps the wide stance of a real photo (real MediaPipe landmarks)", () => {
+    const aspect = WIDE_STANCE_ASPECT;
+    const solved = poseFromWorldLandmarks(WIDE_STANCE_WORLD, {}, {
+      landmarks: WIDE_STANCE_IMAGE,
+      aspect,
+      segments: layoutFigure(TEST_BODY, true),
+    });
+    assert.ok(solved);
+    const got = solvedPoints(solved);
+    // Photo points in view space (x right, y up), units of image height.
+    const img = (i: number) => ({ x: WIDE_STANCE_IMAGE[i].x * aspect, y: -WIDE_STANCE_IMAGE[i].y });
+    const fig = (i: number) => ({ x: got[i].x, y: got[i].y });
+    // Feet apart relative to leg height: the photo's A-shape must survive.
+    const spread = (q: (i: number) => { x: number; y: number }) =>
+      (q(27).x - q(28).x) / ((q(23).y + q(24).y) / 2 - (q(27).y + q(28).y) / 2);
+    const want = spread(img);
+    assert.ok(want > 0.35, `photo spread ${want}`);
+    assert.ok(Math.abs(spread(fig) - want) < 0.05, `feet spread ${spread(fig).toFixed(3)} vs photo ${want.toFixed(3)}`);
+    // Shins point the way the photo shows, seen from the front.
+    const ang = (q: (i: number) => { x: number; y: number }, a: number, b: number) =>
+      (Math.atan2(q(b).x - q(a).x, q(a).y - q(b).y) * 180) / Math.PI;
+    for (const [knee, ankle] of [[25, 27], [26, 28]]) {
+      const d = ang(fig, knee, ankle) - ang(img, knee, ankle);
+      assert.ok(Math.abs(d) < 4, `shin ${knee}-${ankle} off by ${d.toFixed(1)} deg`);
+    }
+    // The stepped-out left leg is splayed out to her left (screen right).
+    assert.ok(ang(fig, 23, 27) > 10, `left leg splay ${ang(fig, 23, 27).toFixed(1)}`);
+    // She faces the camera: no large pelvis turn, no deep knee bend.
+    assert.ok(Math.abs(solved.hips?.y ?? 0) < 12, `hips yaw ${solved.hips?.y}`);
+    for (const side of ["L", "R"]) assert.ok((solved["lowerLeg." + side]?.x ?? 0) < 35, `knee ${side} ${solved["lowerLeg." + side]?.x}`);
+    // Arms still match: right hand hangs at her side, left elbow sticks out.
+    assert.ok(got[16].y < got[24].y && got[16].x < got[12].x + 0.05, "right hand hangs at her side");
+    assert.ok(got[13].x > got[11].x, "left elbow out to the side");
+  });
+
+  it("picks the person over a skeleton fitted to a foreground fist (real MediaPipe landmarks)", () => {
+    const fist = detectionQuality(PUNCH_FIST_IMAGE, PUNCH_ASPECT);
+    assert.equal(fist.plausible, false);
+    assert.ok(fist.issues.includes("upside down"), fist.issues.join(","));
+    const person = detectionQuality(PUNCH_IMAGE, PUNCH_ASPECT);
+    assert.ok(person.plausible, person.issues.join(","));
+    assert.ok(person.tilt < 35, `tilt ${person.tilt}`);
+    assert.equal(pickDetection([fist, null, person]), 2);
+    // The standing photo is good enough on its own, so no extra tries are needed.
+    assert.ok(isConfident(detectionQuality(WIDE_STANCE_IMAGE, WIDE_STANCE_ASPECT)));
+  });
+
+  it("keeps a punching man upright with hidden legs (real MediaPipe landmarks)", () => {
+    const kneeling: Pose = { "upperLeg.L": { x: -80, y: 0, z: 0 }, "lowerLeg.L": { x: 120, y: 0, z: 0 } };
+    for (const previous of [{} as Pose, kneeling]) {
+      const solved = poseFromWorldLandmarks(PUNCH_WORLD, previous, {
+        landmarks: PUNCH_IMAGE,
+        aspect: PUNCH_ASPECT,
+        segments: layoutFigure(TEST_BODY, true),
+      });
+      assert.ok(solved);
+      // The legs are behind the counter: their guessed knees and ankles are not used.
+      for (const name of ["upperLeg.L", "lowerLeg.L", "foot.L", "upperLeg.R", "lowerLeg.R", "foot.R"]) {
+        assert.equal(solved[name], undefined, name);
+      }
+      const j = posedJoints({ ...previous, ...solved } as Pose);
+      // A slight forward lean stays a slight lean.
+      const up = j["neck"].clone().sub(j["spine"]).normalize();
+      const lean = (Math.acos(Math.min(1, up.y)) * 180) / Math.PI;
+      assert.ok(lean < 35, `torso lean ${lean.toFixed(1)}`);
+      assert.ok(up.z > -0.1, "does not lean back");
+      // The punching hand reaches toward the camera, in front of the shoulder.
+      const reach = j["hand.R"].z - j["upperArm.R"].z;
+      assert.ok(reach > 0.2, `right hand forward ${reach.toFixed(2)}`);
+      // The other fist stays low, below the chest.
+      assert.ok(j["hand.L"].y < j["upperArm.L"].y - 0.3, "left hand low");
+      // Elbows bend the natural way (joint limits keep the forearm from folding backward).
+      for (const side of ["L", "R"]) assert.ok((solved["lowerArm." + side]?.x ?? 0) <= 1, `elbow ${side}`);
+      if (previous === kneeling) {
+        // A waist-up result leaves the old legs as they were, as before.
+        assert.deepEqual(solved["upperLeg.L"], undefined);
+      } else {
+        assert.ok(j["upperLeg.L"].y - j["foot.L"].y > 0.75, "standing legs");
+      }
+    }
+  });
+
+  it("does not pose legs whose feet are hidden", () => {
+    const pts = figurePoints({ "upperLeg.L": { x: -60, y: 0, z: 0 }, "lowerLeg.L": { x: 90, y: 0, z: 0 } });
+    const image = imageFromFigure(pts, 1, 0.5);
+    const world = mpFromFigure(pts);
+    const both = poseFromWorldLandmarks(world, {}, { landmarks: image, aspect: 1 });
+    assert.ok(both?.["upperLeg.L"], "visible foot: leg posed");
+    // In the app both landmark sets carry the photo's scores.
+    for (const i of [29, 31]) {
+      image[i] = { ...image[i], visibility: 0.2 };
+      world[i] = { ...world[i], visibility: 0.2 };
+    }
+    const hidden = poseFromWorldLandmarks(world, {}, { landmarks: image, aspect: 1 });
+    assert.ok(hidden);
+    assert.equal(hidden["upperLeg.L"], undefined);
+    assert.ok(hidden["upperLeg.R"], "the other leg is still posed");
+    // Knees and ankles with middling scores are guesses too.
+    const unsure = imageFromFigure(pts, 1, 0.5);
+    const unsureWorld = mpFromFigure(pts);
+    for (const i of [26, 28]) {
+      unsure[i] = { ...unsure[i], visibility: 0.45 };
+      unsureWorld[i] = { ...unsureWorld[i], visibility: 0.45 };
+    }
+    assert.equal(poseFromWorldLandmarks(unsureWorld, {}, { landmarks: unsure, aspect: 1 })?.["upperLeg.R"], undefined);
+  });
+
+  it("limits a torso lean read only from a short torso", () => {
+    const pts = figurePoints({});
+    const image = imageFromFigure(pts, 1, 0.5);
+    // Hips squeezed up toward the shoulders in the photo, world depth flat.
+    const sh = (image[11].y + image[12].y) / 2;
+    for (const i of [23, 24]) image[i] = { ...image[i], y: sh + (image[i].y - sh) * 0.45 };
+    const solved = poseFromWorldLandmarks(mpFromFigure(pts), {}, { landmarks: image, aspect: 1 });
+    assert.ok(solved);
+    const j = posedJoints(solved as Pose);
+    const up = j["neck"].clone().sub(j["spine"]).normalize();
+    const lean = (Math.acos(Math.min(1, up.y)) * 180) / Math.PI;
+    assert.ok(lean < 37, `lean ${lean.toFixed(1)}`);
+    assert.ok(lean > 15, `still leans ${lean.toFixed(1)}`);
+  });
+
+  it("marks joints at or past a crop's cut edge as unseen", () => {
+    const pts: MpLandmark[] = [
+      { x: 0.5, y: 0.2, z: 0, visibility: 0.9, presence: 0.9 },
+      { x: 0.5, y: 0.98, z: 0, visibility: 0.9, presence: 0.9 },
+      { x: 0.5, y: 1.2, z: 0, visibility: 0.9, presence: 0.9 },
+      { x: 0.0, y: 0.5, z: 0, visibility: 0.9, presence: 0.9 },
+    ];
+    // Top 60% of the photo, drawn 1:1 at the top-left of the canvas.
+    const out = uncropLandmarks(pts, { x0: 0, y0: 0, x1: 1, y1: 0.6 }, { offX: 0, offY: 0, scaleX: 1, scaleY: 0.6 });
+    assert.ok(Math.abs(out[0].y - 0.12) < 1e-9);
+    assert.equal(out[0].visibility, 0.9);
+    assert.equal(out[1].visibility, 0, "right at the cut");
+    assert.equal(out[2].presence, 0, "below the cut");
+    assert.equal(out[3].visibility, 0.9, "the photo's own left edge is not a cut");
+  });
+
+});
+
+describe("figure mesh winding", () => {
+  // Faces must be counter-clockwise from outside so front-face culling keeps the
+  // near surface. Inside-out shapes hid the nose and the chest volumes.
+  const bodyParams: BodyParams = { sex: 0, age: 30, heightCm: 168, mass: 0.5, muscle: 0.5, shoulder: 1, hip: 1, torso: 1, leg: 1 };
+  for (const [label, choice] of [["tube", { hands: false, feet: false }], ["detailed", { hands: true, feet: true }]] as const) {
+    it(`faces outward on the ${label} figure, head and chest included`, () => {
+      const segs = layoutFigure(bodyParams, true);
+      const index = new Map(segs.map((s, i) => [s.name, i]));
+      const geom = buildFigureGeometry(segs, bodyParams, index, choice);
+      const pos = geom.getAttribute("position");
+      const nrm = geom.getAttribute("normal");
+      const idx = geom.getIndex();
+      const count = idx ? idx.count : pos.count;
+      const at = (k: number) => (idx ? idx.getX(k) : k);
+      let bad = 0;
+      let total = 0;
+      const p = [new Vector3(), new Vector3(), new Vector3()];
+      const n = new Vector3();
+      for (let k = 0; k + 2 < count; k += 3) {
+        n.set(0, 0, 0);
+        for (let j = 0; j < 3; j++) {
+          const v = at(k + j);
+          p[j].set(pos.getX(v), pos.getY(v), pos.getZ(v));
+          n.add(new Vector3(nrm.getX(v), nrm.getY(v), nrm.getZ(v)));
+        }
+        const face = new Vector3().subVectors(p[1], p[0]).cross(new Vector3().subVectors(p[2], p[0]));
+        if (face.lengthSq() < 1e-14) continue;
+        total++;
+        if (face.dot(n) < 0) bad++;
+      }
+      assert.ok(total > 0);
+      assert.ok(bad / total < 0.01, `${bad} of ${total} faces point inward`);
+    });
+  }
+});
+
+
+describe("imported glTF / GLB props", () => {
+  it("reads a GLB, counts triangles per node and drops textures from the stored copy", () => {
+    const file = awkwardChairGlb(60_000);
+    const doc = readGltf(file);
+    assert.equal(countTriangles(doc.json), 6 * 12);
+    const asset = prepareModel(file, "Wooden_Chair.glb");
+    assert.equal(asset.triangles, 72);
+    assert.equal(asset.name, "Wooden Chair");
+    assert.ok(asset.bytes.length < file.length - 59_000, "texture bytes are not stored");
+    const compact = readGltf(asset.bytes).json;
+    assert.equal(compact.images, undefined);
+    assert.equal(compact.materials, undefined);
+    assert.equal(countTriangles(compact), 72);
+    // Same file twice gives the same asset id, so it is stored once.
+    assert.equal(prepareModel(file, "again.glb").id, asset.id);
+    assert.equal(modelNameFromFile("C:\\models\\chair.gltf"), "chair");
+  });
+
+  it("merges the pieces with their node transforms into one geometry", () => {
+    const tri = { position: [0, 0, 0, 1, 0, 0, 0, 1, 0], normal: [0, 0, 1, 0, 0, 1, 0, 0, 1], index: [0, 1, 2] };
+    const moved = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1];
+    const mirrored = [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const m = mergePieces([
+      { ...tri, matrix: moved },
+      { ...tri, matrix: mirrored },
+    ]);
+    assert.equal(m.position.length, 18);
+    assert.deepEqual(Array.from(m.position.slice(0, 3)), [5, 0, 0]);
+    assert.deepEqual(Array.from(m.position.slice(9, 12)), [-0, 0, 0].map((v) => v + 0));
+    assert.equal(m.position[12], -1);
+    assert.deepEqual(Array.from(m.index), [0, 1, 2, 3, 5, 4], "the mirrored piece keeps facing out");
+    // Normals stay +Z for both (the mirror flips X only).
+    assert.ok(Math.abs(m.normal![2] - 1) < 1e-6 && Math.abs(m.normal![11] - 1) < 1e-6);
+    const n = normalizeModel(m);
+    assert.ok(Math.abs(Math.max(n.size.x, n.size.y, n.size.z) - 1) < 1e-6);
+    for (let i = 0; i < n.position.length; i++) assert.ok(Math.abs(n.position[i]) <= 0.5 + 1e-6);
+  });
+
+  it("scales a huge, sideways, off-centre chair to about a metre, centred and on the floor", async () => {
+    const asset = prepareModel(awkwardChairGlb(), "chair.glb");
+    const geo = await loadModelGeometry(asset);
+    assert.equal(geo.geometry.index!.count, 72 * 3);
+    // Lying on its back: the 91 cm height runs along Z, so Z is the 1 m side.
+    assert.ok(Math.abs(geo.size.z - 1) < 1e-6, "largest side is 1 m: " + JSON.stringify(geo.size));
+    assert.ok(Math.abs(geo.size.x - 44 / 91) < 1e-4);
+    assert.ok(Math.abs(geo.size.y - 42 / 91) < 1e-4);
+    const bb = geo.geometry.boundingBox!;
+    assert.ok(Math.abs(bb.min.x + 0.5) < 1e-6 && Math.abs(bb.max.y - 0.5) < 1e-6 && Math.abs(bb.max.z - 0.5) < 1e-6);
+    const prop = makeModelProp(3, 0, asset.name, asset.id, geo.size);
+    prop.position.x = 1.2;
+    prop.position.z = -0.4;
+    const view = new PropView(prop);
+    view.group.updateMatrixWorld(true);
+    const world = new Box3().setFromObject(view.group);
+    assert.ok(Math.abs(world.min.y) < 1e-6, "sits on the floor");
+    assert.ok(Math.abs((world.min.x + world.max.x) / 2 - 1.2) < 1e-6, "centred on its origin in X");
+    assert.ok(Math.abs((world.min.z + world.max.z) / 2 + 0.4) < 1e-6, "centred on its origin in Z");
+    assert.ok(Math.abs(world.max.z - world.min.z - 1) < 1e-6);
+    view.dispose();
+  });
+
+  it("refuses more than 80,000 triangles with a message to export a lighter mesh", () => {
+    assert.equal(MODEL_TRIANGLE_LIMIT, 80_000);
+    assert.equal(prepareModel(heavyGridGlb(200), "ok.glb").triangles, 80_000);
+    assert.throws(
+      () => prepareModel(heavyGridGlb(201), "scan.glb"),
+      (e: unknown) => e instanceof ModelImportError && /80,802 triangles/.test(e.message) && /lighter mesh/.test(e.message),
+    );
+  });
+
+  it("explains bad or unsupported files instead of crashing", () => {
+    const msg = (bytes: Uint8Array) => {
+      try {
+        prepareModel(bytes, "x.gltf");
+        return "";
+      } catch (e) {
+        assert.ok(e instanceof ModelImportError);
+        return (e as Error).message;
+      }
+    };
+    assert.match(msg(buildBoxModel(chairParts(), { externalBin: true })), /separate file/);
+    assert.match(msg(buildBoxModel(chairParts(), { extensionsRequired: ["KHR_draco_mesh_compression"] })), /Draco/);
+    assert.match(msg(new TextEncoder().encode("solid cube\nfacet normal 0 0 1")), /not a glTF/);
+    assert.match(msg(new Uint8Array(4)), /empty|not a glTF/);
+    assert.equal(prepareModel(buildBoxModel(chairParts(), { embeddedGltf: true }), "embedded.gltf").triangles, 72);
+    assert.ok(compactGlb(readGltf(buildBoxModel(chairParts(), { embeddedGltf: true }))).length > 0);
+  });
+
+  it("stores the GLB once in a saved scene, and undo snapshots hold only the asset id", () => {
+    const asset: ModelAsset = prepareModel(awkwardChairGlb(), "chair.glb");
+    const assets = new Map([[asset.id, asset]]);
+    const size = { x: 0.48, y: 0.46, z: 1 };
+    const a = makeModelProp(1, 0, "chair", asset.id, size);
+    const b = { ...clone(a), id: "p2", name: "chair copy" };
+    const scene = defaultScene();
+    scene.props = [a, b, makeProp(3, "box", 2)];
+    const models = savedModels(scene.props, assets);
+    assert.deepEqual(Object.keys(models), [asset.id]);
+    const json = JSON.stringify({ version: 1, state: scene, models });
+    const needle = models[asset.id].glb.slice(0, 64);
+    assert.equal(json.split(needle).length - 1, 1, "the bytes appear once");
+    const back = loadSavedModels(JSON.parse(json).models);
+    assert.equal(back.length, 1);
+    assert.deepEqual(Array.from(back[0].bytes), Array.from(asset.bytes));
+    const snap = JSON.stringify(historySnapshot(scene));
+    assert.ok(!snap.includes(needle), "no GLB in the undo snapshot");
+    assert.ok(snap.length < 6000, "no vertices in the undo snapshot: " + snap.length);
+    assert.equal(normalizeProp(JSON.parse(snap).props[1], 2)?.model, asset.id);
+    assert.equal(normalizeProp({ ...a, model: undefined }, 1), null);
+  });
+});
+
+
+describe("IK enable, toggle and presets", () => {
+  type View = InstanceType<typeof FigureView>;
+  const bonesOf = (v: View) => (v as unknown as { bones: Map<string, { getWorldPosition(p: Vector3): Vector3 }> }).bones;
+  const joints = (v: View) => {
+    const out = new Map<string, Vector3>();
+    for (const [name, bone] of bonesOf(v)) out.set(name, bone.getWorldPosition(new Vector3()));
+    return out;
+  };
+  const maxDrift = (a: Map<string, Vector3>, b: Map<string, Vector3>) => {
+    let max = 0;
+    let who = "";
+    for (const [name, p] of a) {
+      const d = p.distanceTo(b.get(name)!);
+      if (d > max) {
+        max = d;
+        who = name;
+      }
+    }
+    return { max, who };
+  };
+  // Mirrors PoserEngine.setIk.
+  const setIk = (v: View, on: boolean, limits = true) => {
+    if (v.data.ik === on) return;
+    if (on) v.syncIkTargets(limits);
+    else {
+      v.updateSkeleton(limits, null);
+      v.bakePose(limits);
+    }
+    v.data.ik = on;
+    v.updateSkeleton(limits, null);
+  };
+  const placed = (id: string) => {
+    const data = makeFigure(1, id);
+    data.position = { x: 0.7, y: 0.1, z: -1.2 };
+    data.rotation = { x: 0, y: 35, z: 0 };
+    data.rotationY = 35;
+    data.scale = 1.15;
+    return new FigureView(data);
+  };
+
+  it("turning IK on does not move any joint, for every pose preset", () => {
+    for (const id of ["adult-f", "adult-m", "child"]) {
+      for (const preset of POSE_PRESETS) {
+        const v = placed(id);
+        v.data.pose = clone(preset.pose) as Pose;
+        v.updateSkeleton(true, null);
+        const before = joints(v);
+        setIk(v, true);
+        const d = maxDrift(before, joints(v));
+        assert.ok(d.max < 1e-5, id + " " + preset.id + " moved " + d.who + " by " + d.max);
+      }
+    }
+  });
+
+  it("toggling IK and FK twenty times leaves the pose unchanged", () => {
+    for (const preset of POSE_PRESETS) {
+      for (const limits of [true, false]) {
+        const v = placed("adult-m");
+        v.data.pose = clone(preset.pose) as Pose;
+        v.updateSkeleton(limits, null);
+        const before = joints(v);
+        for (let i = 0; i < 20; i++) {
+          setIk(v, true, limits);
+          setIk(v, false, limits);
+        }
+        const d = maxDrift(before, joints(v));
+        assert.ok(d.max < 1e-4, preset.id + " limits " + limits + " drifted " + d.who + " by " + d.max);
+      }
+    }
+  });
+
+  it("a pose preset applied while IK is on gives exactly that pose", () => {
+    const run = POSE_PRESETS.find((p) => p.id === "run")!;
+    for (const preset of POSE_PRESETS) {
+      if (preset.plant || preset.rotation) continue;
+      const ref = placed("adult-f");
+      ref.data.pose = clone(preset.pose) as Pose;
+      ref.updateSkeleton(true, null);
+      const want = joints(ref);
+
+      const v = placed("adult-f");
+      v.data.pose = clone(run.pose) as Pose;
+      v.updateSkeleton(true, null);
+      setIk(v, true);
+      // Mirrors PoserEngine.applyPosePreset with IK on.
+      v.data.pose = clone(preset.pose) as Pose;
+      v.data.pelvisOffset = { x: 0, y: 0, z: 0 };
+      v.syncIkTargets(true);
+      assert.equal(v.data.ik, true);
+      const d = maxDrift(want, joints(v));
+      assert.ok(d.max < 1e-5, preset.id + " off by " + d.max + " at " + d.who);
+      // And turning IK off afterwards keeps it.
+      setIk(v, false);
+      const d2 = maxDrift(want, joints(v));
+      assert.ok(d2.max < 1e-4, preset.id + " after FK off by " + d2.max + " at " + d2.who);
+    }
+  });
+
+  it("a stale target pulls the limb, which is why presets must re-sync", () => {
+    const v = placed("adult-f");
+    v.updateSkeleton(true, null);
+    setIk(v, true);
+    const before = joints(v);
+    v.data.pose = clone(POSE_PRESETS.find((p) => p.id === "sit")!.pose) as Pose;
+    v.updateSkeleton(true, null);
+    // Without a re-sync the feet are still held at the standing targets.
+    const foot = joints(v).get("foot.L")!;
+    assert.ok(foot.distanceTo(before.get("foot.L")!) < 1e-3);
+  });
+
+  it("dragging a hand target still reaches it and the elbow moves smoothly", () => {
+    const v = new FigureView(makeFigure(1, "adult-m"));
+    v.data.pose = {};
+    v.updateSkeleton(true, null);
+    setIk(v, true);
+    const start = { ...v.data.ikTargets.handL };
+    let lastElbow: Vector3 | null = null;
+    for (let i = 1; i <= 20; i++) {
+      const k = i / 20;
+      // Pull the hand in toward the chest and forward: the arm must bend.
+      v.data.ikTargets.handL = { x: start.x - 0.35 * k, y: start.y + 0.25 * k, z: start.z + 0.25 * k };
+      v.updateSkeleton(true, null);
+      const j = joints(v);
+      const hand = j.get("hand.L")!;
+      const want = new Vector3(v.data.ikTargets.handL.x, v.data.ikTargets.handL.y, v.data.ikTargets.handL.z);
+      assert.ok(hand.distanceTo(want) < 2e-3, "hand misses target by " + hand.distanceTo(want));
+      const elbow = j.get("lowerArm.L")!;
+      if (lastElbow) assert.ok(elbow.distanceTo(lastElbow) < 0.05, "elbow jumped " + elbow.distanceTo(lastElbow));
+      lastElbow = elbow;
+    }
+    // A straight arm pulled in bends with the elbow behind (figure -Z).
+    const shoulder = joints(v).get("upperArm.L")!;
+    const hand = joints(v).get("hand.L")!;
+    const mid = shoulder.clone().add(hand).multiplyScalar(0.5);
+    assert.ok(lastElbow!.z < mid.z, "elbow should point back");
+  });
+
+  it("bendPole keeps a bent limb's direction and defaults for a straight one", () => {
+    const root = new Vector3(0, 0, 0);
+    const end = new Vector3(0, -0.5, 0);
+    const def = new Vector3(0, -0.1, -1);
+    const bent = bendPole(root, end, new Vector3(0.1, -0.25, 0), end, def, 0.3);
+    assert.ok(bent.x > 0.29 && Math.abs(bent.z) < 1e-9, "bent keeps +X side");
+    const straight = bendPole(root, end, new Vector3(0, -0.25, 0), end, def, 0.3);
+    assert.ok(straight.distanceTo(def) < 1e-12, "straight uses the default pole");
+    const mid = solveElbow(root, new Vector3(0, -0.6, 0), 0.3, 0.3, def, new Vector3());
+    assert.ok(mid.distanceTo(new Vector3(0, -0.3, 0)) < 1e-9, "full reach is straight, not nudged");
   });
 });

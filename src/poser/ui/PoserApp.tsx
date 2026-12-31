@@ -29,7 +29,7 @@ const SIDE_TABS: { id: SideTab; label: string; title: string }[] = [
   { id: "figures", label: "Figures", title: "People in the scene" },
   { id: "body", label: "Body", title: "Body joints" },
   { id: "face", label: "Face", title: "Shape the OpenPose face landmarks" },
-  { id: "objects", label: "Objects", title: "Cubes, spheres, cylinders, and pyramids" },
+  { id: "objects", label: "Objects", title: "Cubes, spheres, cylinders, pyramids, and imported models" },
   { id: "export", label: "Export", title: "Plates for ComfyUI" },
 ];
 
@@ -306,6 +306,8 @@ function FigurePanel({
 }) {
   const propCap = props.length >= 16;
   const figure = figures.find((f) => f.id === figureId) ?? null;
+  const [importing, setImporting] = useState(false);
+  const [importNote, setImportNote] = useState<string | null>(null);
   return (
     <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
       {library === "figures" ? (
@@ -406,7 +408,35 @@ function FigurePanel({
                 {kind.label}
               </button>
             ))}
+            <label
+              title={propCap ? "Sixteen objects is the maximum" : "Import a .glb or self-contained .gltf exported from another app. Up to 80,000 triangles. It stays in your browser."}
+              className={`${btn()} ${propCap || importing ? "pointer-events-none opacity-50" : "cursor-pointer"}`}
+            >
+              {importing ? "Importing…" : "Import model"}
+              <input
+                type="file"
+                accept=".glb,.gltf,model/gltf-binary,model/gltf+json"
+                className="hidden"
+                disabled={propCap || importing}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file) return;
+                  setImporting(true);
+                  setImportNote(null);
+                  void engine.importModel(file).then((err) => {
+                    setImporting(false);
+                    setImportNote(err);
+                  });
+                }}
+              />
+            </label>
           </div>
+          {importNote && (
+            <p role="alert" className="text-xs text-warn">
+              {importNote}
+            </p>
+          )}
           {props.length > 0 ? (
             <ul className="flex flex-col gap-1">
               {props.map((prop) => (
@@ -878,11 +908,21 @@ function PosePanel({
         Ground grid
       </label>
       <div className="flex gap-2">
-        <button type="button" title="Copy the left side onto the right" className={btn()} onClick={() => engine.mirror("L2R")}>
-          Mirror L → R
+        <button
+          type="button"
+          title="Copy the figure's own left side onto its right. When the figure faces you, its left is on your right."
+          className={btn()}
+          onClick={() => engine.mirror("L2R")}
+        >
+          Figure's left → right
         </button>
-        <button type="button" title="Copy the right side onto the left" className={btn()} onClick={() => engine.mirror("R2L")}>
-          Mirror R → L
+        <button
+          type="button"
+          title="Copy the figure's own right side onto its left. When the figure faces you, its right is on your left."
+          className={btn()}
+          onClick={() => engine.mirror("R2L")}
+        >
+          Figure's right → left
         </button>
       </div>
       <div>
@@ -1382,3 +1422,5 @@ function Help({ onClose }: { onClose: () => void }) {
     </div>
   );
 }
+
+

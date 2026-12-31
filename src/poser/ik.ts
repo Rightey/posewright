@@ -12,7 +12,8 @@ const _twist = new Quaternion();
 
 /**
  * Two-bone IK (law of cosines) with a pole vector.
- * The bend is pushed toward `pole`. The target is clamped to the reachable range
+ * The bend is pushed toward `pole` (a point; only its offset from the
+ * root-to-target line matters). The target is clamped to the reachable range
  * so the bones keep their rest lengths.
  */
 export function solveElbow(
@@ -25,9 +26,10 @@ export function solveElbow(
 ): Vector3 {
   const axis = new Vector3().subVectors(target, root);
   let dist = axis.length();
-  const max = Math.max(len1, len2, len1 + len2 - 1e-4);
   const min = Math.abs(len1 - len2) + 1e-4;
-  const reach = Math.min(Math.max(dist, min), len1 + len2 - 1e-4);
+  // A fully straight limb is allowed. Clamping a hair short of full reach
+  // would bend a straight arm or leg slightly every time IK is turned on.
+  const reach = Math.min(Math.max(dist, min), len1 + len2);
   if (dist < 1e-8) axis.set(0, 1, 0);
   else axis.multiplyScalar(1 / dist);
   dist = reach;
@@ -102,6 +104,12 @@ function aimTwo(
   lower.updateWorldMatrix(true, false);
 }
 
+function worldScale(mesh: Object3D): number {
+  const scale = new Vector3();
+  mesh.getWorldScale(scale);
+  return (scale.x + scale.y + scale.z) / 3 || 1;
+}
+
 function asVec(v: Vec3): Vector3 {
   return new Vector3(v.x, v.y, v.z);
 }
@@ -153,6 +161,49 @@ export function solveIk(bones: Map<string, Bone>, segments: Map<string, Segment>
   mesh.updateWorldMatrix(true, true);
 }
 
+/**
+ * Which way the elbow or knee points. The FK pose decides whenever the limb
+ * is bent at all, so turning IK on for an unchanged pose leaves the joint
+ * exactly where it was. A straight limb uses the default pole (elbows behind,
+ * knees in front). When a drag lines the target up with the FK bend
+ * direction, the result blends smoothly into the default so the joint never
+ * jumps. `fkEnd` is the FK wrist or ankle; `fkMid` the FK elbow or knee.
+ */
+export function bendPole(
+  root: Vector3,
+  target: Vector3,
+  fkMid: Vector3,
+  fkEnd: Vector3,
+  defaultPole: Vector3,
+  len1: number,
+): Vector3 {
+  const axis = new Vector3().subVectors(target, root);
+  if (axis.lengthSq() < 1e-12) return defaultPole.clone();
+  axis.normalize();
+  const fkAxis = new Vector3().subVectors(fkEnd, root);
+  const fkSide = new Vector3().subVectors(fkMid, root);
+  if (fkAxis.lengthSq() > 1e-12) {
+    fkAxis.normalize();
+    fkSide.addScaledVector(fkAxis, -fkSide.dot(fkAxis));
+  }
+  if (fkSide.length() < 1e-5 * Math.max(1e-6, len1)) return defaultPole.clone();
+  fkSide.normalize();
+  // How much of the FK bend direction survives at the new target.
+  const side = fkSide.clone().addScaledVector(axis, -fkSide.dot(axis));
+  const q = side.length();
+  const t = Math.min(1, Math.max(0, (q - 0.1) / 0.2));
+  const w = t * t * (3 - 2 * t);
+  if (w >= 1) return side.normalize().multiplyScalar(len1).add(root);
+  const defSide = new Vector3().subVectors(defaultPole, root);
+  defSide.addScaledVector(axis, -defSide.dot(axis));
+  if (defSide.lengthSq() < 1e-14) return side.lengthSq() > 1e-14 ? side.normalize().multiplyScalar(len1).add(root) : defaultPole.clone();
+  defSide.normalize();
+  if (side.lengthSq() > 1e-14) side.normalize();
+  const mix = defSide.multiplyScalar(1 - w).addScaledVector(side, w);
+  if (mix.lengthSq() < 1e-10) return defaultPole.clone();
+  return mix.normalize().multiplyScalar(len1).add(root);
+}
+
 function solveLimb(
   bones: Map<string, Bone>,
   segments: Map<string, Segment>,
@@ -168,17 +219,24 @@ function solveLimb(
   const sl = segments.get(lowerName);
   if (!upper || !lower || !su || !sl) return;
   upper.updateWorldMatrix(true, false);
+  lower.updateWorldMatrix(true, false);
   const rootPos = new Vector3();
   upper.getWorldPosition(rootPos);
+  const fkMid = new Vector3();
+  lower.getWorldPosition(fkMid);
+  const fkEnd = lower.localToWorld(new Vector3(sl.tail.x - sl.head.x, sl.tail.y - sl.head.y, sl.tail.z - sl.head.z));
   const localRoot = mesh.worldToLocal(rootPos.clone());
-  const pole = mesh.localToWorld(localRoot.add(poleOffset));
+  const defaultPole = mesh.localToWorld(localRoot.add(poleOffset));
   const target = mesh.localToWorld(asVec(targetLocal));
-  const len1 = Math.max(1e-4, boneLength(su));
-  const len2 = Math.max(1e-4, boneLength(sl));
+  // Bone lengths in world units, so a scaled figure still lines up.
+  const k = worldScale(mesh);
+  const len1 = Math.max(1e-4, boneLength(su)) * k;
+  const len2 = Math.max(1e-4, boneLength(sl)) * k;
   const axis = new Vector3().subVectors(target, rootPos);
-  let dist = axis.length() || 1e-6;
-  const reach = Math.min(Math.max(dist, Math.abs(len1 - len2) + 1e-4), len1 + len2 - 1e-4);
+  const dist = axis.length() || 1e-6;
+  const reach = Math.min(Math.max(dist, Math.abs(len1 - len2) + 1e-4), len1 + len2);
   const clamped = rootPos.clone().add(axis.multiplyScalar(reach / dist));
+  const pole = bendPole(rootPos, clamped, fkMid, fkEnd, defaultPole, len1);
   const mid = solveElbow(rootPos, clamped, len1, len2, pole, new Vector3());
   aimTwo(upper, lower, restVec(su), restVec(sl), rootPos, mid, clamped);
 }
@@ -194,7 +252,9 @@ function solveSpine(bones: Map<string, Bone>, segments: Map<string, Segment>, he
     joints.push(b);
     segs.push(s);
   }
-  const lengths = segs.slice(0, -1).map((s) => boneLength(s));
+  // World units, so a scaled figure keeps its joints where they are.
+  const k = worldScale(mesh);
+  const lengths = segs.slice(0, -1).map((s) => boneLength(s) * k);
   joints[0].updateWorldMatrix(true, false);
   const points = [new Vector3()];
   joints[0].getWorldPosition(points[0]);

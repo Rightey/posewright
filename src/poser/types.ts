@@ -84,7 +84,8 @@ export type FigureData = {
   faceMirror: boolean;
 };
 
-export type PropKind = "box" | "sphere" | "cylinder" | "pyramid";
+/** "model" is an imported glTF / GLB. Its geometry lives in the scene's model table, keyed by PropData.model. */
+export type PropKind = "box" | "sphere" | "cylinder" | "pyramid" | "model";
 
 /** A prop has no skeleton. Size is meters on X, Y, and Z. Y is up. */
 export type PropData = {
@@ -98,6 +99,8 @@ export type PropData = {
   size: Vec3;
   /** When true, a change to one axis scales the other two by the same amount. */
   uniform?: boolean;
+  /** Imported models only: id of the asset in the model table. Never the vertices themselves. */
+  model?: string;
 };
 
 export type CameraMode = "orbit" | "fly";

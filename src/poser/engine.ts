@@ -24,7 +24,8 @@ import {
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
 import { createDepthMaterial, fitDepthRange, FigureView } from "./figure.ts";
-import { PropView } from "./prop.ts";
+import { loadModelGeometry, PropView } from "./prop.ts";
+import { loadSavedModels, ModelImportError, prepareModel, savedModels, type ModelAsset } from "./model.ts";
 import { FACE_PRESETS, applyFaceOffset, clampFace, clampFaceOffsets } from "./face.ts";
 import { bodyCoverage, drawOpenPose, openPoseJson, type PersonPose } from "./openpose.ts";
 import { mirrorPose, POSE_PRESETS, writeHand, writeToes, composedEuler, clampEuler, jointNames, jointsToPose, poseToJoints, type Pose } from "./pose.ts";
@@ -40,7 +41,7 @@ import {
   type ReferenceSettings,
 } from "./reference.ts";
 import { poseFromWorldLandmarks } from "./poseMatch.ts";
-import { detectPose } from "./mediapipeRun.ts";
+import { detectPose, poseLoadMessage } from "./mediapipeRun.ts";
 import { clampParams, headLength } from "./proportions.ts";
 import {
   BODY_PRESETS,
@@ -51,6 +52,8 @@ import {
   FIGURE_COLORS,
   makeFigure,
   makeProp,
+  makeModelProp,
+  historySnapshot,
   normalizeProp,
   objectNudgeAxis,
   clampPropAxis,
@@ -151,6 +154,8 @@ export class PoserEngine {
   private overlay: HTMLCanvasElement;
   private crop: HTMLDivElement;
   private hint: HTMLDivElement;
+  /** Imported model assets by id. Kept out of SceneState so undo never copies them. */
+  private models = new Map<string, ModelAsset>();
   private undoStack: string[] = [];
   private redoStack: string[] = [];
   private raf = 0;
@@ -462,12 +467,7 @@ export class PoserEngine {
   }
 
   private historyBlob() {
-    return {
-      figures: this.state.figures,
-      props: this.state.props ?? [],
-      selection: this.state.selection,
-      jointLimits: this.state.jointLimits,
-    };
+    return historySnapshot(this.state);
   }
 
   private restore(json: string) {
@@ -559,6 +559,33 @@ export class PoserEngine {
     this.state.selection = { figureId: this.state.selection.figureId, bone: null, facePoint: null, propId: prop.id };
     this.attachProp(prop);
     this.touch();
+  }
+
+  /**
+   * Import a .glb or self-contained .gltf as one prop. Returns an error message for the
+   * panel, or null when it worked. Everything stays in the browser.
+   */
+  async importModel(file: File): Promise<string | null> {
+    const props = this.state.props ?? (this.state.props = []);
+    if (props.length >= 16) return "Sixteen objects is the maximum.";
+    try {
+      const fresh = prepareModel(new Uint8Array(await file.arrayBuffer()), file.name);
+      const asset = this.models.get(fresh.id) ?? fresh;
+      const geo = await loadModelGeometry(asset);
+      this.models.set(asset.id, asset);
+      const list = this.state.props ?? (this.state.props = []);
+      if (list.length >= 16) return "Sixteen objects is the maximum.";
+      this.pushHistory();
+      const prop = makeModelProp(this.nextId++, list.length, fresh.name, asset.id, geo.size);
+      list.push(prop);
+      this.state.selection = { figureId: this.state.selection.figureId, bone: null, facePoint: null, propId: prop.id };
+      this.attachProp(prop);
+      this.touch();
+      return null;
+    } catch (err) {
+      if (err instanceof ModelImportError) return err.message;
+      return "That model couldn't be imported (" + String((err as Error)?.message ?? err).slice(0, 120) + ").";
+    }
   }
 
   selectProp(id: string) {
@@ -853,11 +880,31 @@ export class PoserEngine {
     let landmarks;
     try {
       landmarks = await detectPose(image);
-    } catch {
-      return "Could not load the pose model. Check the connection and try again.";
+    } catch (err) {
+      console.error("Posewright: pose model failed to load", err);
+      return poseLoadMessage(err);
     }
     if (!landmarks) return "No person found. Photographs of real people work; drawings and anime usually do not.";
-    const solved = poseFromWorldLandmarks(landmarks.world, view.data.pose, { landmarks: landmarks.image, aspect: landmarks.aspect });
+    console.info(`Posewright: pose from the ${landmarks.source}`, landmarks.quality);
+    this.camera.updateMatrixWorld();
+    const camRight = new Vector3();
+    const camUp = new Vector3();
+    const camBack = new Vector3();
+    this.camera.matrixWorld.extractBasis(camRight, camUp, camBack);
+    const solved = poseFromWorldLandmarks(landmarks.world, view.data.pose, {
+      landmarks: landmarks.image,
+      aspect: landmarks.aspect,
+      flipX: this.reference.flipX === true,
+      camera: {
+        fov: this.camera.fov,
+        right: { x: camRight.x, y: camRight.y, z: camRight.z },
+        up: { x: camUp.x, y: camUp.y, z: camUp.z },
+        // The camera looks down its own -Z, so the look direction is the negated basis Z.
+        forward: { x: -camBack.x, y: -camBack.y, z: -camBack.z },
+      },
+      figureRotation: view.data.rotation ?? { x: 0, y: view.data.rotationY ?? 0, z: 0 },
+      segments: view.segments,
+    });
     if (!solved) return "The shoulders and hips are hidden, so there is nothing to match.";
     this.pushHistory();
     view.data.ik = false;
@@ -870,6 +917,9 @@ export class PoserEngine {
     this.touch();
     const legs = solved["upperLeg.L"] || solved["upperLeg.R"];
     const arms = solved["upperArm.L"] || solved["upperArm.R"];
+    if (!landmarks.quality.plausible) {
+      return `Pose applied to ${view.data.name}, but the person was hard to find in this photo (it looked ${landmarks.quality.issues.join(" and ") || "unclear"}), so check it closely.`;
+    }
     if (arms && !legs) return `Upper body applied to ${view.data.name}. The legs were not visible, so they were left as they were.`;
     if (legs && !arms) return `Legs applied to ${view.data.name}. The arms were not visible, so they were left as they were.`;
     return `Pose applied to ${view.data.name}. It is a starting point, so fix anything that looks wrong.`;
@@ -895,8 +945,17 @@ export class PoserEngine {
     const fig = this.state.figures.find((f) => f.id === id);
     if (!preset || !fig) return;
     this.pushHistory();
+    const view = this.views.find((v) => v.data.id === id);
+    // With IK on, keep the pose that is on screen: bake it, rebuild with the
+    // new proportions, then move the targets onto the new body. Otherwise the
+    // solver would stretch the new limbs toward targets set for the old body.
+    if (view?.data.ik) {
+      view.updateSkeleton(this.state.jointLimits, null);
+      view.bakePose(this.state.jointLimits);
+    }
     fig.params = { ...preset.params };
-    this.views.find((v) => v.data.id === id)?.rebuild(true);
+    view?.rebuild(true);
+    if (view?.data.ik) view.syncIkTargets(this.state.jointLimits);
     this.touch();
   }
 
@@ -905,6 +964,11 @@ export class PoserEngine {
     const preset = POSE_PRESETS.find((p) => p.id === poseId);
     if (!view || !preset) return;
     this.pushHistory();
+    // Place the preset with IK out of the way. If the solver ran here it would
+    // pull the new pose back toward the old targets (and the floor placement
+    // would measure that mangled pose). Targets are re-synced at the end.
+    const ik = view.data.ik;
+    view.data.ik = false;
     const prev = view.data.rotation ?? { x: 0, y: view.data.rotationY, z: 0 };
     const tipped = Math.abs(prev.x) > 1 || Math.abs(prev.z) > 1;
     view.data.rotation = { x: preset.rotation?.x ?? 0, y: prev.y, z: preset.rotation?.z ?? 0 };
@@ -917,8 +981,8 @@ export class PoserEngine {
       const low = preset.plant ? view.surfaceMinY() : view.soleY();
       if (Number.isFinite(low)) view.data.position.y -= low;
     }
-    view.updateSkeleton(false, null);
-    view.captureTargets();
+    view.data.ik = ik;
+    view.syncIkTargets(this.state.jointLimits);
     this.touch();
   }
 
@@ -952,21 +1016,20 @@ export class PoserEngine {
       view.bakePose(this.state.jointLimits);
     }
     view.data.pose = mirrorPose(view.data.pose, direction);
-    const ik = view.data.ik;
-    view.data.ik = false;
-    view.updateSkeleton(this.state.jointLimits, null);
-    view.captureTargets();
-    view.data.ik = ik;
+    view.syncIkTargets(this.state.jointLimits);
     this.touch();
   }
 
   setIk(on: boolean) {
     const view = this.selected();
     if (!view) return;
+    // Clicking IK while it is already on used to recapture targets from the
+    // stale FK pose and snap the figure back to it. Nothing to do here.
+    if (view.data.ik === on) return;
     this.pushHistory();
     if (on) {
-      view.updateSkeleton(this.state.jointLimits, null);
-      view.captureTargets();
+      // Targets come from the pose on screen, so the first solve is a no-op.
+      view.syncIkTargets(this.state.jointLimits);
     } else {
       view.updateSkeleton(this.state.jointLimits, null);
       view.bakePose(this.state.jointLimits);
@@ -2178,7 +2241,14 @@ export class PoserEngine {
   }
 
   async saveScene() {
-    const payload = { version: 1, state: this.state, camera: this.cameraBlob(), reference: this.savedReference() };
+    // Imported models are stored once each, as base64 GLB, beside the state (props only hold the id).
+    const payload = {
+      version: 1,
+      state: this.state,
+      camera: this.cameraBlob(),
+      reference: this.savedReference(),
+      models: savedModels(this.state.props ?? [], this.models),
+    };
     const png = new Uint8Array(await (await this.exportPng("model")).arrayBuffer());
     const withScene = embedPngText(png, SCENE_PNG_KEY, JSON.stringify(payload));
     downloadBlob(new Blob([withScene as BlobPart], { type: "image/png" }), `posewright-scene-${stamp()}.png`);
@@ -2194,13 +2264,23 @@ export class PoserEngine {
     const isPng = buf.length > 8 && buf[0] === 137 && buf[1] === 80 && buf[2] === 78 && buf[3] === 71;
     const embedded = isPng ? readPngText(buf, SCENE_PNG_KEY) : null;
     if (isPng && !embedded) throw new Error("That PNG has no Posewright scene.");
-    let data: { version: number; state: SceneState; camera?: ReturnType<PoserEngine["cameraBlob"]>; reference?: unknown };
+    let data: { version: number; state: SceneState; camera?: ReturnType<PoserEngine["cameraBlob"]>; reference?: unknown; models?: unknown };
     try {
       data = JSON.parse(embedded ?? new TextDecoder().decode(buf));
     } catch {
       throw new Error("That file is not a Posewright scene.");
     }
     if (!data?.state?.figures) throw new Error("That file is not a Posewright scene.");
+    // Build imported model geometry before anything is replaced.
+    const missingModels = new Set<string>();
+    for (const asset of loadSavedModels(data.models)) {
+      try {
+        await loadModelGeometry(this.models.get(asset.id) ?? asset);
+        if (!this.models.has(asset.id)) this.models.set(asset.id, asset);
+      } catch {
+        missingModels.add(asset.id);
+      }
+    }
     this.pushHistory();
     for (const v of this.views) v.dispose();
     this.views = [];
@@ -2210,7 +2290,7 @@ export class PoserEngine {
     this.state.props = (data.state.props ?? [])
       .slice(0, 16)
       .map((raw, i) => normalizeProp(raw, i + 1))
-      .filter((p): p is PropData => p != null);
+      .filter((p): p is PropData => p != null && (p.kind !== "model" || (this.models.has(p.model!) && !missingModels.has(p.model!))));
     this.state.selection = data.state.selection ?? { figureId: this.state.figures[0]?.id ?? null, bone: null };
     this.state.jointLimits = data.state.jointLimits ?? true;
     this.state.showJoints = data.state.showJoints ?? true;
