@@ -26,8 +26,6 @@ npm run build:html
 
 This writes `standalone/posewright.html`, one self-contained file with everything inlined. Double-click it to open Posewright in your browser. This build includes only the poser: no sign-in, database, or PWA pieces. The normal `npm run dev` and `npm run build` are unchanged.
 
-**Standing rule.** `posewright.html` is not stored in the repository (`standalone/` is gitignored). The download link above serves the copy attached to the latest GitHub release. Whenever changes are pushed to `main`, run `npm run build:html` and publish a new release with `standalone/posewright.html` uploaded as `posewright.html`, so the download matches `main`. Do not commit the HTML file.
-
 `npm run build` writes a static production bundle. Unit tests:
 
 ```bash
