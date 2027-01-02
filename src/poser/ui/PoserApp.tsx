@@ -602,7 +602,7 @@ function ReferenceSection({ engine, reference }: { engine: PoserEngine; referenc
             {reference.inFront
               ? "Drawn over the figures. Lower the opacity to see them through it."
               : "Behind the figures. The backdrop and floor are hidden while it shows."}{" "}
-            Never included in exports. Save scene keeps it.
+            Never drawn into an export. Load scene brings it back from the PNG.
           </p>
         </>
       )}
@@ -1045,7 +1045,7 @@ function ExportPanel({
     <div className="scroll-thin flex min-h-0 flex-1 flex-col gap-2 overflow-auto p-3">
       <h2 className="text-sm font-semibold">Export for ComfyUI</h2>
       <div>
-        <p className="mb-1 text-xs text-muted">Angles and scene</p>
+        <p className="mb-1 text-xs text-muted">Angles</p>
         <div className="flex flex-wrap gap-1">
           <button type="button" title="Download every joint as XYZ degrees" className={btn()} onClick={() => engine.savePose()}>
             Save angles
@@ -1063,10 +1063,7 @@ function ExportPanel({
               }}
             />
           </label>
-          <button type="button" title="Download a shaded PNG with the scene stored inside it" className={btn()} onClick={() => void engine.saveScene()}>
-            Save scene
-          </button>
-          <label title="Load a scene PNG, or an older scene JSON" className={btn()}>
+          <label title="Load the scene stored in any Posewright PNG, or an older scene file" className={btn()}>
             Load scene
             <input
               type="file"
@@ -1158,7 +1155,7 @@ function ExportPanel({
         <button type="button" title="Download OpenPose JSON" className={btn()} onClick={() => void engine.downloadJson()}>
           JSON
         </button>
-        <button type="button" title="Zip every conditioning image (E in orbit mode)" className={btn(true)} onClick={() => void engine.exportAll()}>
+        <button type="button" title="Zip every conditioning image (E in orbit mode). Each PNG also stores the scene." className={btn(true)} onClick={() => void engine.exportAll()}>
           Export all
         </button>
       </div>

@@ -2201,8 +2201,11 @@ export class PoserEngine {
   async exportAll() {
     const { width, height } = this.state.export;
     const items: ZipItem[] = [];
+    const scene = JSON.stringify(this.sceneRecord());
     const push = async (name: string, blob: Blob) => {
-      items.push({ name, data: new Uint8Array(await blob.arrayBuffer()) });
+      let data = new Uint8Array(await blob.arrayBuffer());
+      if (name.endsWith(".png")) data = this.withScene(data, scene);
+      items.push({ name, data });
     };
     await push("openpose.png", await this.exportPng("openpose"));
     await push("wireframe.png", await this.wireBlobReal(width, height));
@@ -2233,25 +2236,27 @@ export class PoserEngine {
 
   async download(kind: ExportKind) {
     const blob = kind === "wire" ? await this.wireBlobReal(this.state.export.width, this.state.export.height) : await this.exportPng(kind);
-    downloadBlob(blob, `${kind}-${stamp()}.png`);
+    const png = this.withScene(new Uint8Array(await blob.arrayBuffer()));
+    downloadBlob(new Blob([png as BlobPart], { type: "image/png" }), `${kind}-${stamp()}.png`);
   }
 
   async downloadJson() {
     downloadBlob(await this.exportJson(), `openpose-${stamp()}.json`);
   }
 
-  async saveScene() {
-    // Imported models are stored once each, as base64 GLB, beside the state (props only hold the id).
-    const payload = {
+  /** Imported models are stored once each, as base64 GLB. Props only hold the id. The picture is unchanged. */
+  private sceneRecord() {
+    return {
       version: 1,
       state: this.state,
       camera: this.cameraBlob(),
       reference: this.savedReference(),
       models: savedModels(this.state.props ?? [], this.models),
     };
-    const png = new Uint8Array(await (await this.exportPng("model")).arrayBuffer());
-    const withScene = embedPngText(png, SCENE_PNG_KEY, JSON.stringify(payload));
-    downloadBlob(new Blob([withScene as BlobPart], { type: "image/png" }), `posewright-scene-${stamp()}.png`);
+  }
+
+  private withScene(png: Uint8Array, scene = JSON.stringify(this.sceneRecord())): Uint8Array {
+    return embedPngText(png, SCENE_PNG_KEY, scene);
   }
 
   private savedReference(): (ReferenceSettings & { src: string; name: string }) | null {
